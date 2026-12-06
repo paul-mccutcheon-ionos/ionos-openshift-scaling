@@ -1,338 +1,60 @@
-const dotenv          = require('dotenv');
 const express         = require('express');
 const fetch           = require('node-fetch');
-const https           = require('https');
 const path            = require('path');
 const fs              = require('fs');
 const dnsTls          = require('./dns-tls');
 
-// Load .env, additionally accepting a PEM/OpenSSH private key pasted as a normal
-// multi-line block (KEY=-----BEGIN ... newline ... -----END ...-----), which dotenv
-// alone would truncate to the first line. Quoted and \n-escaped forms still work.
-function loadEnv(override = false) {
-  dotenv.config({ override, quiet: true });
-  let text;
-  try { text = fs.readFileSync(path.join(__dirname, '.env'), 'utf8'); } catch { return; }
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
-    if (!m) continue;
-    let j = i, first = m[2].trim();
-    // KEY= on its own line with the key block starting on the next line
-    if (!first && j + 1 < lines.length && /^["']?-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(lines[j + 1].trim())) first = lines[++j].trim();
-    if (!/^["']?-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(first)) continue;
-    const parts = [first];
-    while (!/-----END [A-Z ]*PRIVATE KEY-----/.test(parts[parts.length - 1]) && j + 1 < lines.length) {
-      j++;
-      parts.push(lines[j].trim());
-    }
-    if (!/-----END [A-Z ]*PRIVATE KEY-----/.test(parts[parts.length - 1])) continue;
-    if (!override && process.env[m[1]] !== undefined && process.env[m[1]] !== "") { i = j; continue; }
-    process.env[m[1]] = parts.join('\n').replace(/^["']|["']$/g, '');
-    i = j;
-  }
-}
+// Shared IONOS core (lib/): platform-neutral helpers, also used by the Kubernetes app. Imported under the names this file
+// has always used, so the call sites below are unchanged.
+const { loadEnv: loadEnvFrom } = require('./lib/env');
+function loadEnv(override = false) { return loadEnvFrom(__dirname, override); }
 loadEnv();
-
-// IONOS block-storage performance classes. Current API values are ESSENTIAL / BALANCED /
-// PERFORMANCE (formerly HDD / SSD Standard / SSD Premium; legacy names are deprecated for new
-// volumes). Accepts either naming and returns the current API value.
-function volClass(v, dflt = 'BALANCED') {
-  const k = String(v || '').trim().toUpperCase().replace(/_/g, ' ');
-  if (k === 'PERFORMANCE' || k === 'SSD PREMIUM') return 'PERFORMANCE';
-  if (k === 'BALANCED' || k === 'SSD STANDARD' || k === 'SSD') return 'BALANCED';
-  if (k === 'ESSENTIAL' || k === 'HDD') return 'ESSENTIAL';
-  return dflt;
+const { volClass, ionosGet, ionosPost, ionosPatch, ionosPatchChecked, ionosDetach, ionosAction, ionosWaitState, ionosWaitAvailable, ionosInstanceType, ionosStorageHeadroom, ionosFailedServerCreate, isCubeTemplate, ionosGetRetry, ipBlockLocation, ftpHostForLoc, ionosZoneFromLocation, orderableCpuFamilies, rankCpuFamilies, resolveCpuFamiliesForLocation } = require('./lib/ionos-api');
+const kubeApi = require('./lib/kube-api');
+kubeApi.setApiLabel('OpenShift API');
+const { INSECURE_AGENT, kubeGet: ocpGet, kubePatch: ocpPatch, kubePut: ocpPut, kubeDelete: ocpDelete, kubeApply: ocpApplyObj,
+  kubePostJson: ocpPostJson, removeNodeTaints, isMasterNode, isNodeReady, nodeIpOf, podReady, retryTransient: cpRetry } = kubeApi;
+const { sshConnect, sshRunScript, ensureRemoteCommand, sshRunScriptStreaming } = require('./lib/ssh');
+const { requireFields, durMinutes, pemNorm, shortHash, decodeDataUrl, encodeDataUrl, fmtBytes, fmtSeconds, sleepMs } = require('./lib/util');
+const httpLib = require('./lib/http');
+// SSE streams of the install wizard also feed the install-run journal (a reloaded page re-attaches to the running phase).
+function makeSseHelpers(res) {
+  return httpLib.makeSseHelpers(res, { run: res.locals && res.locals.ncwRun, onEvent: ncwRunEvent, onFinish: ncwRunFinish });
 }
+
+
 const bcrypt          = require('bcryptjs');
-const { Client: Ssh } = require('ssh2');
 const PDFDocument     = require('pdfkit');
 
 const app      = express();
 const PORT     = process.env.PORT || 3000;
-const CLOUD_API = 'https://api.ionos.com/cloudapi/v6';
 
-// Self-signed TLS agent — used exclusively for calls to the user-supplied OCP cluster API URL.
-const INSECURE_AGENT = new https.Agent({ rejectUnauthorized: false });
 
 app.use(express.json());
 
-// Every Server-Sent-Events response gets a ': keepalive' comment every 15 s. Steps that stay silent for minutes (decompressing and converting an
-// image, dnf, ISO generation) otherwise let a proxy close the connection and the browser reports 'network error' while the work continues.
-app.use((req, res, next) => {
-  const orig = res.setHeader.bind(res);
-  res.setHeader = function (name, value) {
-    const r = orig(name, value);
-    if (String(name).toLowerCase() === 'content-type' && /text[/]event-stream/.test(String(value)) && !res._sseKeepalive) {
-      res._sseKeepalive = setInterval(() => { try { if (!res.writableEnded && !res.destroyed) res.write(': keepalive' + String.fromCharCode(10, 10)); } catch (_) {} }, 15000);
-      const stop = () => clearInterval(res._sseKeepalive);
-      res.on('close', stop); res.on('finish', stop);
-    }
-    return r;
-  };
-  next();
-});
+// Keep-alives so the front proxy does not cut slow SSE streams or slow JSON answers (details in lib/http.js).
+app.use(httpLib.sseKeepalive());
+app.use('/api', httpLib.slowJsonKeepalive());
 
-// Plain JSON requests that can take more than a minute (control-plane readiness against a slow cluster API) were cut off by the front
-// proxy in front of nginx (HAProxy, ~60 s idle timeout): the browser got its "<html><body>504" page and reported "Unexpected token '<'".
-// After 25 s without an answer, send the headers and a space every 20 s (leading whitespace is valid JSON); the JSON follows when ready.
-// A late error keeps HTTP 200 (the status is already sent) and is marked with _lateStatus so the page still treats it as an error.
-// Applies to every JSON POST under /api (Get Token runs `oc login` on the management host, which can also exceed 60 s); SSE
-// endpoints send their headers at once, so the timer never fires for them.
-app.use('/api', (req, res, next) => {
-  if (req.method !== 'POST') return next();
-  let ka = null;
-  const start = setTimeout(() => {
-    if (res.headersSent || res.writableEnded) return;
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
-    res.write(' ');
-    ka = setInterval(() => { try { if (!res.writableEnded && !res.destroyed) res.write(' '); } catch (_) {} }, 20000);
-  }, 25000);
-  const stop = () => { clearTimeout(start); if (ka) clearInterval(ka); };
-  res.on('close', stop); res.on('finish', stop);
-  const origJson = res.json.bind(res), origStatus = res.status.bind(res);
-  let wantStatus = 200;
-  res.status = code => { wantStatus = code; if (!res.headersSent) origStatus(code); return res; };
-  res.json = body => {
-    if (!res.headersSent) { stop(); return origJson(body); }
-    stop();
-    const out = wantStatus >= 400 && body && typeof body === 'object' ? { ...body, _lateStatus: wantStatus } : body;
-    res.end(JSON.stringify(out));
-    return res;
-  };
-  const origSend = res.send.bind(res);
-  res.send = body => {
-    if (!res.headersSent) { stop(); return origSend(body); }
-    if (body && typeof body === 'object' && !Buffer.isBuffer(body)) return res.json(body);
-    stop(); res.end(typeof body === 'string' && !/^\s*[[{"]/.test(body) ? JSON.stringify({ error: body, _lateStatus: wantStatus >= 400 ? wantStatus : undefined }) : body);
-    return res;
-  };
-  next();
-});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ── OpenShift API helpers ──────────────────────────────────────────────────
 
-async function ocpGet(apiUrl, urlPath, token) {
-  const res = await fetch(`${apiUrl}${urlPath}`, {
-    headers: { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' },
-    agent: INSECURE_AGENT
-  });
-  if (!res.ok) {
-    let detail = '';
-    try {
-      const body = await res.json();
-      detail = body.message || body.reason || JSON.stringify(body);
-    } catch (_) {
-      detail = await res.text().catch(() => '');
-    }
-    const err = new Error(`OpenShift API returned HTTP ${res.status}${detail ? ': ' + detail : ''} (${urlPath})`);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-}
 
-async function ocpPatch(apiUrl, urlPath, token, body) {
-  const res = await fetch(`${apiUrl}${urlPath}`, {
-    method: 'PATCH',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/merge-patch+json',
-      'Accept': 'application/json'
-    },
-    body: JSON.stringify(body),
-    agent: INSECURE_AGENT
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    const err  = new Error(`OpenShift API PATCH ${urlPath} returned ${res.status}: ${text}`);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-}
 
-async function ocpPut(apiUrl, urlPath, token, body) {
-  const res = await fetch(`${apiUrl}${urlPath}`, {
-    method: 'PUT',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
-    body: JSON.stringify(body),
-    agent: INSECURE_AGENT
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    const err  = new Error(`OpenShift API PUT ${urlPath} returned ${res.status}: ${text}`);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-}
 
-async function ocpDelete(apiUrl, urlPath, token) {
-  const res = await fetch(`${apiUrl}${urlPath}`, {
-    method: 'DELETE',
-    headers: { 'Authorization': `Bearer ${token}`, 'Accept': 'application/json' },
-    agent: INSECURE_AGENT
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    const err  = new Error(`OpenShift API DELETE ${urlPath} returned ${res.status}: ${text}`);
-    err.status = res.status;
-    throw err;
-  }
-  // 200/202/204 — parse JSON only if there is a body
-  const ct = res.headers.get('content-type') || '';
-  return ct.includes('json') ? res.json() : {};
-}
 
 // ── IONOS Cloud API helpers ────────────────────────────────────────────────
 
-async function ionosGet(urlPath, ionosToken) {
-  const res = await fetch(`${CLOUD_API}${urlPath}`, {
-    headers: { 'Authorization': `Bearer ${ionosToken}`, 'Accept': 'application/json' }
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    const err  = new Error(`IONOS Cloud API ${urlPath} returned ${res.status}: ${text}`);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-}
 
-async function ionosPost(urlPath, ionosToken, body) {
-  const res = await fetch(`${CLOUD_API}${urlPath}`, {
-    method:  'POST',
-    headers: {
-      'Authorization': `Bearer ${ionosToken}`,
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    const err  = new Error(`IONOS Cloud API POST ${urlPath} returned ${res.status}: ${text}`);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-}
 
-async function ionosPatch(urlPath, ionosToken, body) {
-  const res = await fetch(`${CLOUD_API}${urlPath}`, {
-    method:  'PATCH',
-    headers: {
-      'Authorization': `Bearer ${ionosToken}`,
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    const err  = new Error(`IONOS Cloud API PATCH ${urlPath} returned ${res.status}: ${text}`);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-}
 
-// PATCH that waits for IONOS's asynchronous request to finish and throws if it FAILED. A 202 only means "accepted":
-// e.g. making a legacy-BIOS volume the boot device of a Sierra Forest server is accepted and then fails in the
-// request, with the reason in the request status (and nothing changes).
-async function ionosPatchChecked(urlPath, ionosToken, body, timeoutMs = 180000) {
-  const res = await fetch(`${CLOUD_API}${urlPath}`, {
-    method: 'PATCH',
-    headers: { 'Authorization': `Bearer ${ionosToken}`, 'Content-Type': 'application/json', 'Accept': 'application/json' },
-    body: JSON.stringify(body)
-  });
-  if (!res.ok) throw new Error(`IONOS Cloud API PATCH ${urlPath} returned ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  const loc = res.headers.get('location');
-  if (!loc) return;
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, 3000));
-    const st = await (await fetch(loc, { headers: { 'Authorization': `Bearer ${ionosToken}`, 'Accept': 'application/json' } })).json().catch(() => ({}));
-    const s = st.metadata?.status;
-    if (s === 'DONE') return;
-    if (s === 'FAILED') throw new Error(`IONOS request failed for PATCH ${urlPath}: ${st.metadata?.message || 'no message'}`);
-  }
-  throw new Error(`Timed out waiting for IONOS to apply PATCH ${urlPath}`);
-}
 
-// Detach a volume or similar sub-resource without deleting the resource itself.
-async function ionosDetach(urlPath, ionosToken) {
-  const res = await fetch(`${CLOUD_API}${urlPath}`, {
-    method:  'DELETE',
-    headers: { 'Authorization': `Bearer ${ionosToken}`, 'Accept': 'application/json' }
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    const err  = new Error(`IONOS Cloud API DELETE ${urlPath} returned ${res.status}: ${text}`);
-    err.status = res.status;
-    throw err;
-  }
-}
 
-// Server lifecycle actions: start / stop / reboot (POST with no body, returns 202).
-async function ionosAction(urlPath, ionosToken) {
-  const res = await fetch(`${CLOUD_API}${urlPath}`, {
-    method:  'POST',
-    headers: { 'Authorization': `Bearer ${ionosToken}`, 'Accept': 'application/json' }
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    const err  = new Error(`IONOS Cloud API POST ${urlPath} returned ${res.status}: ${text}`);
-    err.status = res.status;
-    throw err;
-  }
-}
 
-// Poll a resource until its metadata.state is one of the accepted states (or FAILED / timeout).
-async function ionosWaitState(urlPath, ionosToken, acceptStates = ['AVAILABLE'], timeoutMs = 180000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, 4000));
-    let data;
-    try {
-      data = await ionosGet(urlPath, ionosToken);
-    } catch (e) {
-      // A rejected token never recovers by waiting: fail now with the real reason instead of timing out minutes later.
-      if (e.status === 401 || e.status === 403) {
-        const err = new Error(`IONOS rejected the API token (HTTP ${e.status}) while waiting for ${urlPath}. The token has expired or been revoked: create a new token, put it in the wizard and retry (the steps already done are reused).`);
-        err.status = e.status;
-        throw err;
-      }
-      continue;   // transient error (network, 5xx, 404 right after create): keep polling
-    }
-    const state = data?.metadata?.state;
-    if (acceptStates.includes(state)) return data;
-    if (state === 'FAILED') {
-      const err = new Error(`Resource ${urlPath} entered FAILED state`);
-      err.status = 500;
-      throw err;
-    }
-  }
-  const err = new Error(`Timed out after ${timeoutMs / 1000}s waiting for ${urlPath} to become ${acceptStates.join(' or ')}`);
-  err.status = 504;
-  throw err;
-}
 
-// Convenience wrapper — most resources settle to AVAILABLE
-function ionosWaitAvailable(urlPath, ionosToken, timeoutMs = 180000) {
-  return ionosWaitState(urlPath, ionosToken, ['AVAILABLE'], timeoutMs);
-}
 
-// Wait for a server to finish stopping — IONOS sets stopped servers to INACTIVE
-function ionosWaitStopped(urlPath, ionosToken, timeoutMs = 120000) {
-  return ionosWaitState(urlPath, ionosToken, ['INACTIVE', 'AVAILABLE'], timeoutMs);
-}
 
 // ── Core OpenShift cluster state ───────────────────────────────────────────
 
@@ -470,15 +192,6 @@ async function fetchClusterState(apiUrl, ocpToken) {
 
 // ── Validation helpers ─────────────────────────────────────────────────────
 
-function requireFields(res, body, fields) {
-  for (const f of fields) {
-    if (!body[f] && body[f] !== 0) {
-      res.status(400).json({ error: `Field '${f}' is required.` });
-      return false;
-    }
-  }
-  return true;
-}
 
 // ── Routes — OpenShift ─────────────────────────────────────────────────────
 
@@ -607,23 +320,6 @@ async function resolveClusterCliImage(apiUrl, token) {
   } catch (_) { return null; }
 }
 
-// Create-or-replace one object. `base` is the collection path (no host).
-async function ocpApplyObj(apiUrl, token, base, name, body) {
-  let existing = null;
-  try { existing = await ocpGet(apiUrl, `${base}/${encodeURIComponent(name)}`, token); }
-  catch (e) { if (e.status !== 404) throw e; }
-  if (existing) {
-    body.metadata.resourceVersion = existing.metadata.resourceVersion;
-    return ocpPut(apiUrl, `${base}/${encodeURIComponent(name)}`, token, body);
-  }
-  const r = await fetch(`${apiUrl}${base}`, {
-    method: 'POST',
-    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json', 'Accept': 'application/json' },
-    body: JSON.stringify(body), agent: INSECURE_AGENT
-  });
-  if (!r.ok) throw new Error(`POST ${base} returned ${r.status}: ${await r.text()}`);
-  return r.json();
-}
 
 // ══ Post-upgrade check / repair ═════════════════════════════════════════════
 // Replays, as idempotent checks with optional fixes, everything that had to be done by hand to get
@@ -643,25 +339,7 @@ async function ignLocation(conn) {
 const IGN_BACKUP_DIR = '/root/ign-backups';          // outside the HTTP docroot on purpose
 const MIN_PROVISION_MINUTES = 30;                    // IONOS VM + volume + image boot can take 15–20 min
 
-function durMinutes(s) {
-  if (!s) return null;
-  let m = 0, x; const re = /(\d+(?:\.\d+)?)(h|m|s)/g;
-  while ((x = re.exec(s))) m += x[2] === 'h' ? +x[1] * 60 : x[2] === 'm' ? +x[1] : +x[1] / 60;
-  return m;
-}
-const pemNorm = s => (s || '').replace(/\s+/g, '');
-const shortHash = s => require('crypto').createHash('sha256').update(pemNorm(s)).digest('hex').slice(0, 12);
 
-function decodeDataUrl(src) {
-  const m = /^data:([^,]*),([\s\S]*)$/.exec(src || '');
-  if (!m) return null;
-  return /;base64/.test(m[1]) ? Buffer.from(m[2], 'base64').toString('utf8') : decodeURIComponent(m[2]);
-}
-function encodeDataUrl(pem, oldSrc) {
-  const m = /^(data:[^,]*,)/.exec(oldSrc || '');
-  const prefix = m && /;base64/.test(m[1]) ? m[1] : 'data:text/plain;charset=utf-8;base64,';
-  return prefix + Buffer.from(pem).toString('base64');
-}
 const ignCas = ign => ign?.ignition?.security?.tls?.certificateAuthorities || [];
 
 // The CA the Machine Config Server currently presents — from the worker user-data secret.
@@ -1010,14 +688,6 @@ async function nlbIngressState(ctx, ports = [80, 443]) {
 const OPCT_TESTS_TAINT = 'node-role.kubernetes.io/tests';
 const AUTOSCALER_TAINT = 'ToBeDeletedByClusterAutoscaler';
 
-async function removeNodeTaints(apiUrl, token, nodeName, keys) {
-  const node = await ocpGet(apiUrl, `/api/v1/nodes/${encodeURIComponent(nodeName)}`, token);
-  const have = node.spec?.taints || [];
-  const keep = have.filter(t => !keys.includes(t.key));
-  if (keep.length === have.length) return false;
-  await ocpPatch(apiUrl, `/api/v1/nodes/${encodeURIComponent(nodeName)}`, token, { spec: { taints: keep.length ? keep : null } });
-  return true;
-}
 
 async function routerTaintState(ctx) {
   const A = ctx.apiUrl, T = ctx.token;
@@ -1091,20 +761,6 @@ app.post('/api/post-upgrade/repair', async (req, res) => {
   } catch (e) { res.status(502).json({ error: e.message, results }); }
 });
 
-// Instance type text for a MachineSet's providerSpec (the console's MachineSets "Instance type" column reads
-// providerSpec.value.instanceType). Same naming as the provider's machine.openshift.io/instance-type label, so the
-// MachineSets and Machines pages agree: dcore-8c-16g, vcpu-4c-8g, cube-basic-m, gpu-h200-s.
-function ionosInstanceType(serverType, cores, ramMB, templateName) {
-  const slug = t => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-  const size = `${cores}c-${Math.floor((Number(ramMB) + 512) / 1024)}g`;
-  let tpl = slug(templateName);
-  switch (String(serverType).toUpperCase()) {
-    case 'CUBE': tpl = tpl.replace(/-cube/g, '').replace(/cube-/g, ''); return 'cube-' + (tpl || size);
-    case 'GPU':  return 'gpu-' + (tpl || size);
-    case 'VCPU': return 'vcpu-' + size;
-    default:     return 'dcore-' + size;
-  }
-}
 
 // The cluster's infrastructure name ("infra ID", e.g. ocp1-d4lt9): the prefix of every Machine and MachineSet name the
 // OpenShift installer generates, and the value of the machine.openshift.io/cluster-api-cluster label.
@@ -1129,24 +785,7 @@ const CP_MAX_MEMBERS = 6;                                     // etcd: 3 or 5 is
 const CP_SETS = { dcore: 'control-dcore-ionos', cube: 'control-cube-ionos', vcpu: 'control-vcpu-ionos' };
 const CP_WATCHED_OPERATORS = ['etcd', 'kube-apiserver', 'kube-controller-manager', 'kube-scheduler', 'openshift-apiserver', 'authentication', 'machine-config', 'network', 'dns'];
 
-const isMasterNode = n => 'node-role.kubernetes.io/master' in (n.metadata?.labels || {}) || 'node-role.kubernetes.io/control-plane' in (n.metadata?.labels || {});
-const isNodeReady  = n => (n.status?.conditions || []).some(c => c.type === 'Ready' && c.status === 'True');
-const nodeIpOf     = n => (n.status?.addresses || []).find(a => a.type === 'InternalIP')?.address;
-const podReady     = p => p.status?.phase === 'Running' && (p.status?.containerStatuses || []).length > 0 && (p.status.containerStatuses || []).every(c => c.ready);
 
-// The API server answers 429 "storage is (re)initializing", 5xx or times out for a while whenever etcd restarts or rolls a new
-// revision, which happens after every control-plane membership change. A long-running add/retire must ride that out, not abort.
-async function cpRetry(fn, { tries = 14, delayMs = 15000, alsoRetry = null } = {}) {
-  for (let i = 0; ; i++) {
-    try { return await fn(); }
-    catch (e) {
-      const transient = [429, 500, 502, 503, 504].includes(e.status) || (alsoRetry && alsoRetry.test(e.message || '')) ||
-        /HTTP 429|HTTP 50[0234]|storage is \(re\)initializing|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|ECONNABORTED|EPIPE|socket hang up|socket disconnected|TLS connection|timed? ?out|TLS handshake|unexpected EOF|Unable to connect to the server|connection refused|leader/i.test(e.message || '');
-      if (!transient || i >= tries - 1) throw e;
-      await new Promise(r => setTimeout(r, delayMs));
-    }
-  }
-}
 
 // Everything the status view and the safety checks need, read-only.
 async function cpGather(ctx) {
@@ -1210,26 +849,7 @@ async function cpFindMasterImages(ctx) {
   return { location, images };
 }
 
-// IONOS counts all SSD-class volumes and DAS (Cube) storage together against one contract limit (ssdLimitPerContract),
-// across EVERY datacenter in the contract. The DCD shows them as separate bars, which hides how close the sum is.
-async function ionosStorageHeadroom(token) {
-  const c = await ionosGet('/contracts', token);
-  const rl = c.items?.[0]?.properties?.resourceLimits;
-  if (!rl || !rl.ssdLimitPerContract) return null;
-  const usedMiB = (rl.ssdVolumeProvisioned || 0) + (rl.dasVolumeProvisioned || 0);
-  return { limitGiB: Math.round(rl.ssdLimitPerContract / 1024), usedGiB: Math.round(usedMiB / 1024), freeGiB: Math.round((rl.ssdLimitPerContract - usedMiB) / 1024) };
-}
 
-// A server-create request that IONOS accepted (202) but then FAILED asynchronously leaves no server behind, yet the
-// provider keeps polling the id it was given. Look the failure up so the wait can stop with the real reason.
-async function ionosFailedServerCreate(token, dc, sinceMs) {
-  const d = await ionosGet('/requests?depth=2&limit=100&filter.method=POST', token);   // newest first; filter by time here (IONOS's createdAfter filter format is picky)
-  const hit = (d.items || [])
-    .filter(q => (q.properties?.url || '').includes(`/datacenters/${dc}/servers?`) && Date.parse(q.metadata?.createdDate) >= sinceMs - 60000 &&
-                 q.metadata?.requestStatus?.metadata?.status === 'FAILED')
-    .sort((a, b) => b.metadata.createdDate.localeCompare(a.metadata.createdDate))[0];
-  return hit ? (hit.metadata.requestStatus.metadata.message || 'the request FAILED').replace(/^\[[^\]]+\]\s*/, '') : null;
-}
 
 // Clean up after IONOS rejected a create: drop the MachineSet we created (when it had no machines before) and restart
 // the provider, which otherwise stays stuck on a server that never existed and blocks all other machine work.
@@ -2190,12 +1810,6 @@ function cpRetireGate(g, checks, target, needReplacement = true) {
   return { blockers, warnings, remaining, healthyAfter };
 }
 
-const ocpPostJson = async (apiUrl, urlPath, token, body) => {
-  const res = await fetch(`${apiUrl}${urlPath}`, { method: 'POST', headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(body), agent: INSECURE_AGENT });
-  if (!res.ok) { const e = new Error(`OpenShift API POST ${urlPath} returned ${res.status}: ${(await res.text()).slice(0, 200)}`); e.status = res.status; throw e; }
-  return res.json().catch(() => ({}));
-};
-const sleepMs = ms => new Promise(r => setTimeout(r, ms));
 
 // Cordon, then evict every pod that is not a DaemonSet / static (mirror) pod, honouring PodDisruptionBudgets (429 = retry).
 async function cpDrainNode(ctx, nodeName, { log, timeoutMs = 20 * 60000 }) {
@@ -4493,11 +4107,6 @@ app.post('/api/ionos/location-cpu-families', async (req, res) => {
   }
 });
 
-// A Cube template is one of the "Basic" / "Memory" Cube sizes — not a GPU (H200) template.
-function isCubeTemplate(t) {
-  const p = t?.properties || {};
-  return /cube/i.test(p.name || '') && !/gpu/i.test(p.category || '');
-}
 
 // GET /api/ionos/templates?token=...
 // Lists IONOS Cube templates (id, name, cores, ram, storage) — this catalog
@@ -4698,102 +4307,15 @@ app.post('/api/ionos/create-worker', async (req, res) => {
 
 // ── Formatting helpers ─────────────────────────────────────────────────────
 
-function fmtBytes(b) {
-  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GiB';
-  if (b >= 1048576)    return (b / 1048576).toFixed(1)    + ' MiB';
-  if (b >= 1024)       return (b / 1024).toFixed(0)       + ' KiB';
-  return b + ' B';
-}
 
-function fmtSeconds(s) {
-  if (!isFinite(s) || s < 0) return '';
-  if (s < 60)   return Math.round(s) + 's';
-  if (s < 3600) return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-}
 
 // ── SSH helpers ────────────────────────────────────────────────────────────
 // All SSH commands are sent to `bash -s` via stdin so no shell escaping is
 // needed — the script text is written as a clean stdin stream.
 
-function sshConnect(host, username, privateKey, passphrase) {
-  return new Promise((resolve, reject) => {
-    const conn = new Ssh();
-    conn.on('ready', () => resolve(conn));
-    conn.on('error', reject);
-    const opts = {
-      host, port: 22, username, privateKey,
-      // Keep the connection alive during long idle periods (worker boot can take 10+ min)
-      keepaliveInterval: 30000,
-      keepaliveCountMax: 10
-    };
-    if (passphrase) opts.passphrase = passphrase;
-    conn.connect(opts);
-  });
-}
 
-// Execute a bash script (passed as stdin). Returns { stdout, stderr }.
-function sshRunScript(conn, script) {
-  return new Promise((resolve, reject) => {
-    let stdout = '', stderr = '';
-    conn.exec('bash -s', (err, stream) => {
-      if (err) return reject(err);
-      stream.on('data',        chunk => { stdout += chunk.toString(); });
-      stream.stderr.on('data', chunk => { stderr += chunk.toString(); });
-      stream.on('close', code => {
-        if (code !== 0) {
-          const tail = (stderr || stdout).trim().slice(-1200);
-          reject(new Error(`Exit ${code}: ${tail}`));
-        } else {
-          resolve({ stdout, stderr });
-        }
-      });
-      stream.end(script);
-    });
-  });
-}
 
-// Same as above but calls onData(text) for every chunk (real-time output).
-// Makes sure a command exists on the management host, installing the package with dnf when it does not (RHEL 9 management VMs).
-// Returns true when the command is available afterwards. `pkgs` are tried in order.
-async function ensureRemoteCommand(conn, cmd, pkgs, log) {
-  const has = async () => (await sshRunScript(conn, `command -v ${cmd} 2>/dev/null || echo MISSING`)).stdout.trim() !== 'MISSING';
-  if (await has()) return true;
-  for (const pkg of pkgs) {
-    if (log) log(`  ${cmd} is not installed on the management host - installing ${pkg} (dnf)...\n`);
-    try { await sshRunScript(conn, `dnf install -y ${pkg} 2>&1 | tail -3`); } catch (_) { /* try the next package */ }
-    if (await has()) { if (log) log(`  ${cmd} installed.\n`); return true; }
-  }
-  return false;
-}
 
-function sshRunScriptStreaming(conn, script, onData) {
-  return new Promise((resolve, reject) => {
-    let stdout = '', stderr = '';
-    conn.exec('bash -s', (err, stream) => {
-      if (err) return reject(err);
-      stream.on('data', chunk => {
-        const s = chunk.toString();
-        stdout += s;
-        onData(s);
-      });
-      stream.stderr.on('data', chunk => {
-        const s = chunk.toString();
-        stderr += s;
-        onData(s);
-      });
-      stream.on('close', code => {
-        if (code !== 0) {
-          const tail = (stderr || stdout).trim().slice(-1200);
-          reject(new Error(`Exit ${code}: ${tail}`));
-        } else {
-          resolve({ stdout, stderr });
-        }
-      });
-      stream.end(script);
-    });
-  });
-}
 
 // ── ISO automation — SSE endpoint ──────────────────────────────────────────
 // Streams Server-Sent Events so the browser can display live progress.
@@ -6872,67 +6394,9 @@ oc get csr --no-headers 2>/dev/null | awk '$NF=="Pending"{print "CSR " $1 " " $3
   return { start() { timer = setInterval(tick, 60000); }, stop() { stopped = true; clearInterval(timer); } };
 }
 
-// GET that tolerates IONOS read-after-write lag (a just-created server can briefly 404 or
-// have no NIC IP yet): retries until the resource exists and `ready(result)` is true.
-async function ionosGetRetry(path, token, ready = () => true, tries = 18, delayMs = 5000) {
-  let lastErr;
-  for (let i = 0; i < tries; i++) {
-    try { const r = await ionosGet(path, token); if (ready(r)) return r; lastErr = new Error('resource not ready yet'); }
-    catch (e) { lastErr = e; if (!/404|not ready/i.test(e.message || '')) throw e; }
-    await new Promise(r => setTimeout(r, delayMs));
-  }
-  throw lastErr;
-}
 
-// Public IP blocks are reserved in the shared Frankfurt pool (de/fra) for all three sites;
-// the API rejects de/fra/1 and de/fra/2 ("Please use location de/fra instead").
-function ipBlockLocation(loc) { return /^de\/fra\/\d+$/.test(loc || '') ? 'de/fra' : loc; }
 
-// IONOS FTP hostname from VDC location: de/fra/2 → ftp-fra-2.ionos.com
-function ftpHostForLoc(loc) {
-  const p    = (loc || 'de/fra').split('/');
-  const city = p[1] || p[0] || 'fra';
-  const zone = p[2] || '';
-  return zone ? `ftp-${city}-${zone}.ionos.com` : `ftp-${city}.ionos.com`;
-}
 
-// topology.kubernetes.io/zone value for a node in a given IONOS location.
-// Accepts either slash form (de/fra, de/fra/1, de/fra/2) or the Machine API
-// dash form already used for cross-site Frankfurt diversity (de-fra,
-// de-fra-1, de-fra-2) — the physical DC sites reachable via PCC must map to
-// distinct zones so topology-spread-aware workloads (and OPCT) see them as
-// separate failure domains, not one merged zone.
-function ionosZoneFromLocation(loc) {
-  if (!loc) return 'de-fra';
-  if (!loc.includes('/')) return loc; // already dash form, e.g. de-fra-2
-  const known = { 'de/fra': 'de-fra', 'de/fra/1': 'de-fra-1', 'de/fra/2': 'de-fra-2' };
-  return known[loc] || loc.replace(/\//g, '-');
-}
-
-// SSE helper factory
-function makeSseHelpers(res) {
-  res.setHeader('Content-Type',  'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection',    'keep-alive');
-  res.flushHeaders();
-  // A proxy in front of the app drops a stream that stays silent for a minute or so (dnf, downloads and ISO generation print
-  // nothing for that long), which the wizard shows as an error while the work carries on. A comment line every 15 s prevents it.
-  const keepAlive = setInterval(() => { try { res.write(': keepalive\n\n'); } catch (_) {} }, 15000);
-  res.on('close', () => clearInterval(keepAlive));
-  res.on('finish', () => clearInterval(keepAlive));
-  // The phase keeps running when the browser goes away (reload, PC restart); its events go to the live run, which a resumed page re-attaches to.
-  const run  = res.locals && res.locals.ncwRun;
-  const emit = obj             => {
-    if (run) ncwRunEvent(run, obj);
-    try { if (!res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch (_) {}
-  };
-  const end  = ()              => { try { if (!res.writableEnded) res.end(); } catch (_) {} };
-  const step = (label, status) => emit({ type: 'step', label, status });
-  const log  = text            => emit({ type: 'log',  text });
-  const done = (msg, data)     => { emit({ type: 'done',  message: msg, ...(data ? { data } : {}) }); end(); if (run) ncwRunFinish(run, 'done'); };
-  const fail = msg             => { emit({ type: 'error', message: msg }); end(); if (run) ncwRunFinish(run, 'error', msg); };
-  return { emit, step, log, done, fail };
-}
 
 // GET /api/new-cluster/mgmt-images?location=de/fra/2&token=...
 // Returns IONOS HDD images suitable for the management VM, sorted RHEL-family 9 first.
@@ -6976,77 +6440,8 @@ app.get('/api/new-cluster/mgmt-images', async (req, res) => {
   }
 });
 
-// Hardcoded fallbacks by exact IONOS location, used only when the live
-// /locations/{...} lookup below fails. Frankfurt's 3 sites are physically
-// distinct DCs with independent hardware — de/fra/1 and de/fra/2 are NOT
-// variants of de/fra, so this must be keyed by the full location string,
-// never a "/N" suffix stripped down to a shared base. Confirmed against the
-// live IONOS Locations API on 2026-08-21:
-//   de/fra   (frankfurt)      → INTEL_XEON, AMD_EPYC
-//   de/fra/1 (frankfurt-west) → INTEL_SIERRAFOREST, AMD_TURIN   (no AMD_EPYC!)
-//   de/fra/2 (frankfurt-east) → AMD_EPYC, INTEL_SIERRAFOREST, AMD_TURIN
-const CPU_FAMILY_DEFAULTS = {
-  'de/fra':   [{ family: 'INTEL_XEON' }, { family: 'AMD_EPYC' }],
-  'de/fra/1': [{ family: 'INTEL_SIERRAFOREST' }, { family: 'AMD_TURIN' }],
-  'de/fra/2': [{ family: 'AMD_EPYC' }, { family: 'INTEL_SIERRAFOREST' }, { family: 'AMD_TURIN' }],
-  'de/txl':   [{ family: 'AMD_EPYC' }, { family: 'INTEL_XEON' }],
-  'gb/lhr':   [{ family: 'AMD_EPYC' }, { family: 'INTEL_XEON' }],
-  'gb/bhx':   [{ family: 'AMD_EPYC' }, { family: 'INTEL_ICELAKE' }],
-  'us/las':   [{ family: 'AMD_EPYC' }, { family: 'INTEL_XEON' }],
-  'us/ewr':   [{ family: 'AMD_EPYC' }, { family: 'INTEL_XEON' }],
-  'es/vit':   [{ family: 'AMD_EPYC' }, { family: 'INTEL_XEON' }],
-  'fr/par':   [{ family: 'AMD_EPYC' }, { family: 'INTEL_XEON' }],
-};
 
-// Shared by /api/new-cluster/cpu-families and the create-infra fallback below.
-// IONOS's Locations API takes the location's exact id as-is, e.g.
-// /locations/de/fra/1 — do NOT strip any "/N" suffix before calling it, that
-// silently queries a *different*, unrelated site (see comment above).
-// The location API lists every CPU family the site ever supported, including legacy ones the DCD no longer offers (de/fra/2
-// still lists AMD_EPYC and INTEL_ICELAKE next to Sierra Forest and Turin; ordering EPYC there fails with VDC-5-601 "not enough
-// physical resources"). There is no orderability flag in the API, so: where a modern family exists at the location, mark the
-// legacy ones and sort them last, so callers default to a family that can really be ordered.
-const LEGACY_CPU_FAMILIES = ['AMD_EPYC', 'AMD_OPTERON', 'INTEL_XEON', 'INTEL_SKYLAKE', 'INTEL_ICELAKE'];
-const MODERN_CPU_FAMILIES = ['INTEL_SIERRAFOREST', 'AMD_TURIN'];
-// The Locations API also lists families a site does not actually offer (gb/bhx lists AMD_TURIN, but Worcester only has
-// AMD EPYC Milan and Intel Ice Lake). Where a site's real hardware is known, only those families are offered.
-const ORDERABLE_CPU_FAMILIES = { 'gb/bhx': ['AMD_EPYC', 'INTEL_ICELAKE'] };
-function orderableCpuFamilies(location, names) {
-  const only = ORDERABLE_CPU_FAMILIES[location];
-  if (!only) return names;
-  const f = names.filter(n => only.includes(n));
-  return f.length ? f : names;
-}
-function rankCpuFamilies(names) {
-  const hasModern = names.some(n => MODERN_CPU_FAMILIES.includes(n));
-  const legacy = new Set(hasModern ? names.filter(n => LEGACY_CPU_FAMILIES.includes(n)) : []);
-  const order = [...names].sort((a, b) => (legacy.has(a) - legacy.has(b)) || (names.indexOf(a) - names.indexOf(b)));
-  return { order, legacy };
-}
 
-async function resolveCpuFamiliesForLocation(location, token) {
-  try {
-    const data  = await ionosGet(`/locations/${location}`, token);
-    const archs = data?.properties?.cpuArchitecture || [];
-    if (archs.length > 0) {
-      const { order, legacy } = rankCpuFamilies(orderableCpuFamilies(location, archs.map(a => a.cpuFamily)));
-      return {
-        families: order.map(name => { const a = archs.find(x => x.cpuFamily === name);
-          return {
-            family:    a.cpuFamily,
-            maxCores:  a.maxCores,
-            maxRamGB:  Math.round((a.maxRam || 0) / 1024),
-            vendor:    a.vendor || '',
-            legacy:    legacy.has(a.cpuFamily),
-          }; })
-      };
-    }
-  } catch (_) { /* fall through to defaults */ }
-  return {
-    families: CPU_FAMILY_DEFAULTS[location] || [{ family: 'AMD_EPYC' }, { family: 'INTEL_XEON' }, { family: 'AMD_TURIN' }],
-    fallback: true,
-  };
-}
 
 // GET /api/new-cluster/cpu-families?location=de/txl&token=...
 // Returns Dedicated Core CPU families available in the given IONOS location.
