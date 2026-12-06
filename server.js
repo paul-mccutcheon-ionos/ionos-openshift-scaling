@@ -2088,9 +2088,8 @@ app.get('/api/frankfurt/suggest-ip', async (req, res) => {
     const ocpToken = req.query.ocpToken || process.env.OCP_BEARER_TOKEN   || '';
     if (apiUrl && ocpToken) {
       try {
-        const msBase = `${apiUrl}/apis/machine.openshift.io/v1beta1/namespaces/openshift-machine-api/machinesets`;
-        const r = await ocpReq('GET', msBase, ocpToken);
-        for (const ms of (r.data?.items || [])) {
+        const msList = await ocpGet(apiUrl, '/apis/machine.openshift.io/v1beta1/namespaces/openshift-machine-api/machinesets', ocpToken);
+        for (const ms of (msList.items || [])) {
           const nics = ms.spec?.template?.spec?.providerSpec?.value?.nics || [];
           for (const nic of nics) {
             for (const ip of (nic.ips || [])) {
@@ -2818,6 +2817,7 @@ ip route show default | grep -q default || ip route add default via ${gw} metric
       let effectiveImageId = ionosImageId;
       let _fraDoPcc       = false;   // triggers Phase 2 after MachineSet
       let _fraPrimaryLan  = 0;
+      let otherSiteTag    = '';   // fra, fra1, fra2: set below for Frankfurt diversity, used for the ionos-site node label
 
       if (frankfurtDiversity) {
         // With three Frankfurt sites now live (de/fra, de/fra/1, de/fra/2), the
@@ -2832,7 +2832,7 @@ ip route show default | grep -q default || ip route add default via ${gw} metric
         const locationRegionMap = { 'de/fra': 'de-fra', 'de/fra/1': 'de-fra-1', 'de/fra/2': 'de-fra-2' };
         effectiveRegion = locationRegionMap[otherLocation] || otherLocation.replace(/\//g, '-');
         // fra, fra1, fra2 — used for the FTP site tag and the ionos-site node label.
-        const otherSiteTag = otherLocation.split('/').slice(1).join('') || 'fra';
+        otherSiteTag = otherLocation.split('/').slice(1).join('') || 'fra';
 
         // Pre-flight: ensure selected image is available in the secondary location.
         // If it's only in the primary location, auto-copy via FTP from the management host.
@@ -3535,7 +3535,7 @@ echo "ALT_WRITE_OK"
       // Delete any stale Machines that belong to this MachineSet but have a different
       // datacenterID — left over from a previous failed run where the VDC was recreated.
       try {
-        const machineApiBase = `${apiUrl}/apis/machine.openshift.io/v1beta1/namespaces/openshift-machine-api/machines`;
+        const machineApiBase = `${clusterApiUrl}/apis/machine.openshift.io/v1beta1/namespaces/openshift-machine-api/machines`;
         const labelSel = `machine.openshift.io%2Fcluster-api-machineset=${encodeURIComponent(targetMsName)}`;
         const existing = await ocpReq('GET', `${machineApiBase}?labelSelector=${labelSel}`, undefined);
         for (const m of existing.data?.items || []) {
@@ -4894,6 +4894,10 @@ echo "Write complete — synced"
             await new Promise(r => setTimeout(r, 90000));
 
             // ── 2. Attach to management host (retry up to 3×) ────────────────
+            // Snapshot the host's block devices first, so step 3 can tell which device is the worker's SSD.
+            const ssdDevsBefore = await sshRunScript(conn, `
+lsblk -dno NAME 2>/dev/null | sort | tr '\\n' ','
+`).then(r => r.stdout.trim());
             log('Attaching main SSD to management host…\n');
             let mgmtAttached = false;
             for (let attempt = 1; attempt <= 3; attempt++) {
@@ -4948,7 +4952,7 @@ echo "ERROR: main SSD device did not appear on mgmt host" >&2; exit 1
             // Location B: XFS root partition → OSTree deployment etc + direct /etc
             //   Read by NetworkManager directly on first boot regardless of dracut.
             // Writing to both guarantees DNS config survives regardless of RHCOS version.
-            const nmBase64 = Buffer.from(nmKeyfile).toString('base64');
+            const nmBase64 = Buffer.from(nmKeyfileLive).toString('base64');
             const writeResult = await sshRunScript(conn, `
 set -e
 
