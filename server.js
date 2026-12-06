@@ -849,6 +849,16 @@ async function cpFindMasterImages(ctx) {
   return { location, images };
 }
 
+// A Dedicated Core control-plane node needs a CPU family the datacenter's location really offers. Refuse an unknown one before
+// any Machine is created (IONOS would only reject it at server create time). A legacy family is allowed, with a warning.
+async function cpCheckCpuFamily(token, location, family, log) {
+  if (!location) return;
+  const r = await resolveCpuFamiliesForLocation(location, token);
+  const fam = (r.families || []).find(f => f.family === family);
+  if (!fam) throw new Error(`CPU family ${family} is not offered at ${location} (offered: ${(r.families || []).map(f => f.family).join(', ')}).`);
+  if (fam.legacy && log) log(`Note: ${family} is a legacy family at ${location}; IONOS may refuse it for lack of capacity (VDC-5-601).\n`);
+}
+
 
 
 // Clean up after IONOS rejected a create: drop the MachineSet we created (when it had no machines before) and restart
@@ -1009,7 +1019,11 @@ app.post('/api/control-plane/status', async (req, res) => {
     const cpms = await cpCpmsState(ctx);
     const mhc  = await cpMhcState(ctx);
     let infraId = ''; try { infraId = await clusterInfraId(ctx.apiUrl, ctx.token); } catch (_) {}
-    res.json({ ...g, checks: checks.items, canAdd: checks.canAdd, masterImages: checks.images.images, nlb, storage, sets: CP_SETS, maxMembers: CP_MAX_MEMBERS, cpms, mhc, infraId });
+    let cpuFamilies = null;
+    if (ctx.ionos && checks.images.location) {
+      try { cpuFamilies = { location: checks.images.location, ...(await resolveCpuFamiliesForLocation(checks.images.location, ctx.ionos.token)) }; } catch (_) {}
+    }
+    res.json({ ...g, checks: checks.items, canAdd: checks.canAdd, masterImages: checks.images.images, cpuFamilies, nlb, storage, sets: CP_SETS, maxMembers: CP_MAX_MEMBERS, cpms, mhc, infraId });
   } catch (e) { res.status(502).json({ error: e.message }); }
 });
 
@@ -1161,6 +1175,7 @@ app.post('/api/control-plane/add', async (req, res) => {
     } else {
       Object.assign(spec, { serverType: 'ENTERPRISE', cores: parseInt(b.cores, 10) || 8, ramMB: (parseInt(b.ramGiB, 10) || 16) * 1024, diskGB: parseInt(b.diskGB, 10) || 600,
                             diskType: 'SSD_PREMIUM', cpuFamily: b.cpuFamily || 'INTEL_SIERRAFOREST' });
+      await cpCheckCpuFamily(ctx.ionos.token, region, spec.cpuFamily, log);
     }
     if (spec.cores < 4 || spec.ramMB < 16 * 1024) throw new Error('A control-plane node needs at least 4 vCPU and 16 GiB RAM.');
     log(`Type ${spec.serverType}: ${spec.cores} vCPU / ${Math.round(spec.ramMB / 1024)} GiB / ${spec.diskGB} GB ${spec.diskType} · image ${img.name} · LAN ${lan} · ${region}\n`);
@@ -1390,6 +1405,7 @@ app.post('/api/control-plane/add-indexed', async (req, res) => {
     } else {
       Object.assign(spec, { serverType: 'ENTERPRISE', cores: parseInt(b.cores, 10) || 8, ramMB: (parseInt(b.ramGiB, 10) || 16) * 1024, diskGB: parseInt(b.diskGB, 10) || 600,
                             diskType: 'SSD_PREMIUM', cpuFamily: b.cpuFamily || 'INTEL_SIERRAFOREST' });
+      await cpCheckCpuFamily(ctx.ionos.token, region, spec.cpuFamily, log);
     }
     if (spec.cores < 4 || spec.ramMB < 16 * 1024) throw new Error('A control-plane node needs at least 4 vCPU and 16 GiB RAM.');
     if (spec.serverType === 'CUBE') {
@@ -1527,6 +1543,8 @@ app.post('/api/control-plane/change-type', async (req, res) => {
       spec = { serverType: 'VCPU', cores: parseInt(b.cores, 10) || 8, ramMB: (parseInt(b.ramGiB, 10) || 16) * 1024, diskGB: parseInt(b.diskGB, 10) || 600, diskType: 'SSD_STANDARD' };
     } else {
       spec = { serverType: 'ENTERPRISE', cores: parseInt(b.cores, 10) || 8, ramMB: (parseInt(b.ramGiB, 10) || 16) * 1024, diskGB: parseInt(b.diskGB, 10) || 600, diskType: 'SSD_PREMIUM', cpuFamily: b.cpuFamily || 'INTEL_SIERRAFOREST' };
+      const dcInfo = await ionosGet(`/datacenters/${encodeURIComponent(ctx.ionos.dc)}`, ctx.ionos.token);
+      await cpCheckCpuFamily(ctx.ionos.token, dcInfo.properties?.location || '', spec.cpuFamily, log);
     }
     if (spec.cores < 4 || spec.ramMB < 16 * 1024) throw new Error('A control-plane node needs at least 4 vCPU and 16 GiB RAM.');
     const instanceType = ionosInstanceType(spec.serverType, spec.cores, spec.ramMB, spec.templateName);
@@ -1553,10 +1571,11 @@ app.post('/api/control-plane/change-type', async (req, res) => {
       templateUuid: spec.templateUuid || null, cpuFamily: spec.serverType === 'ENTERPRISE' ? spec.cpuFamily : null, placement,
       disk: { ...(cur.disk || {}), size: spec.diskGB, type: spec.diskType, availabilityZone: 'AUTO' },
     };
-    const same = cur.serverType === value.serverType && cur.instanceType === instanceType && (cur.templateUuid || null) === value.templateUuid && cur.image === imageId;
+    const same = cur.serverType === value.serverType && cur.instanceType === instanceType && (cur.templateUuid || null) === value.templateUuid && cur.image === imageId
+      && (cur.cpuFamily || null) === value.cpuFamily;
     step(`Cluster ready - ${g.masters.length} masters, CPMS Active (OnDelete)`, 'ok');
-    log(`Now:    ${cur.serverType} ${cur.instanceType} (${cur.cores} vCPU / ${Math.round((cur.ram || 0) / 1024)} GiB, ${cur.disk?.size} GB ${cur.disk?.type})\n`);
-    log(`Target: ${spec.serverType} ${instanceType} (${spec.cores} vCPU / ${Math.round(spec.ramMB / 1024)} GiB, ${spec.diskGB} GB ${spec.diskType})${spec.templateName ? ' - ' + spec.templateName : ''}\n`);
+    log(`Now:    ${cur.serverType} ${cur.instanceType}${cur.cpuFamily ? ' ' + cur.cpuFamily : ''} (${cur.cores} vCPU / ${Math.round((cur.ram || 0) / 1024)} GiB, ${cur.disk?.size} GB ${cur.disk?.type})\n`);
+    log(`Target: ${spec.serverType} ${instanceType}${spec.cpuFamily ? ' ' + spec.cpuFamily : ''} (${spec.cores} vCPU / ${Math.round(spec.ramMB / 1024)} GiB, ${spec.diskGB} GB ${spec.diskType})${spec.templateName ? ' - ' + spec.templateName : ''}\n`);
     if (!same) {
       step('Updating the ControlPlaneMachineSet template…', 'working');
       await cpRetry(() => ocpPatch(A, `${CP_CPMS}/cluster`, T, { spec: { template: { machines_v1beta1_machine_openshift_io: { spec: { providerSpec: { value } } } } } }));

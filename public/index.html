@@ -525,7 +525,7 @@
   </div>
 
   <div class="banner-title">
-    OpenShift Scaling Tool <span style="font-size:0.72em;font-weight:600;color:#fbbf24;background:#2d1f00;border-radius:999px;padding:0.15rem 0.65rem;vertical-align:middle">v1.26.1</span>
+    OpenShift Scaling Tool <span style="font-size:0.72em;font-weight:600;color:#fbbf24;background:#2d1f00;border-radius:999px;padding:0.15rem 0.65rem;vertical-align:middle">v1.26.2</span>
   </div>
 
   <div class="banner-actions">
@@ -1871,7 +1871,8 @@
       </div>
       <div class="form-group cp-dcore cp-cpufam" style="display:none">
         <label for="cp-cpufamily">CPU family</label>
-        <input type="text" id="cp-cpufamily" value="INTEL_SIERRAFOREST" style="width:100%" />
+        <select id="cp-cpufamily" style="width:100%"><option value="">Run &ldquo;Check readiness&rdquo; first</option></select>
+        <div class="field-note" id="cp-cpufamily-note">The CPU families IONOS offers at the cluster's datacenter location.</div>
       </div>
       <div class="form-group cp-cube">
         <label for="cp-cube-template">Cube template</label>
@@ -3354,6 +3355,20 @@
     const imgSel = document.getElementById('cp-image');
     const avail = (d.masterImages || []).filter(i => i.state === 'AVAILABLE');
     imgSel.innerHTML = avail.length ? avail.map(i => `<option value="${escHtml(i.id)}">${escHtml(i.name)}</option>`).join('') : '<option value="">No master image yet &mdash; use &ldquo;Create master image&rdquo;</option>';
+    // CPU family select: what the cluster datacenter's location offers (modern families first, legacy ones flagged)
+    const famSel = document.getElementById('cp-cpufamily'), famNote = document.getElementById('cp-cpufamily-note');
+    const cf = d.cpuFamilies;
+    if (cf && cf.families && cf.families.length) {
+      const prev = famSel.value;
+      famSel.innerHTML = cf.families.map(f => {
+        const label = (CPU_FAMILY_LABELS[f.family] || f.family) + (f.maxCores ? `  (max ${f.maxCores}C / ${f.maxRamGB} GB)` : '') + (f.legacy ? '  - legacy, may not be orderable' : '');
+        return `<option value="${escHtml(f.family)}">${escHtml(label)}</option>`;
+      }).join('');
+      famSel.value = [...famSel.options].some(o => o.value === prev) ? prev : famSel.options[0].value;
+      if (famNote) famNote.textContent = `CPU families IONOS offers at ${cf.location} (the cluster's datacenter)${cf.fallback ? ' - built-in list, the live lookup failed' : ''}.`;
+    } else {
+      famSel.innerHTML = '<option value="">CPU families could not be read - run Check readiness again</option>';
+    }
     // retire select: only the fixed nodes
     const rs = document.getElementById('cp-retire-node');
     const fixed = d.masters.filter(m => !m.managed);
@@ -3421,7 +3436,7 @@
       machineType: type, serverZone, diskZones, autoSpread: zoneMode === 'spread', imageId: document.getElementById('cp-image').value,
       backupConfirmed: document.getElementById('cp-backup-ok').checked, replaceConfirm: true,
       cores: document.getElementById('cp-cores').value, ramGiB: document.getElementById('cp-ram').value, diskGB: document.getElementById('cp-disk').value,
-      cpuFamily: document.getElementById('cp-cpufamily').value.trim(), cubeTemplateId: document.getElementById('cp-cube-template').value }), log,
+      cpuFamily: document.getElementById('cp-cpufamily').value, cubeTemplateId: document.getElementById('cp-cube-template').value }), log,
       (msg) => { done.innerHTML = '<strong>&#10003; Done.</strong> ' + escHtml(msg); done.classList.remove('hidden'); cpStatus(); },
       (m) => { err.textContent = m; err.style.display = 'block'; cpUpdateAddButton(); });
   }
@@ -3569,7 +3584,7 @@
       machineType: type, count, lanId, zoneMode, serverZone, diskZones, autoSpread, imageId: document.getElementById('cp-image').value, backupConfirmed: document.getElementById('cp-backup-ok').checked,
       swapRetire: swap, retireConfirm: swap,
       cores: document.getElementById('cp-cores').value, ramGiB: document.getElementById('cp-ram').value, diskGB: document.getElementById('cp-disk').value,
-      cpuFamily: document.getElementById('cp-cpufamily').value.trim(), cubeTemplateId: document.getElementById('cp-cube-template').value }), log,
+      cpuFamily: document.getElementById('cp-cpufamily').value, cubeTemplateId: document.getElementById('cp-cube-template').value }), log,
       (msg) => { done.innerHTML = '<strong>&#10003; Done.</strong> ' + escHtml(msg); done.classList.remove('hidden'); cpStatus(); },
       (m) => { err.textContent = m; err.style.display = 'block'; cpUpdateAddButton(); });
   }
