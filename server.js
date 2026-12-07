@@ -1249,7 +1249,12 @@ app.post('/api/control-plane/backup', async (req, res) => {
     const out = await withMgmtSsh(ctx, async conn => (await sshRunScript(conn,
       `oc --token='${ctx.token}' debug node/${target.name} -- chroot /host /usr/local/bin/cluster-backup.sh /home/core/assets/backup 2>&1 | tail -12`)).stdout);
     const ok = /snapshot db and kube resources are successfully saved/i.test(out);
-    res.status(ok ? 200 : 502).json({ ok, node: target.name, path: '/home/core/assets/backup', output: out.slice(-1200) });
+    if (ok) return res.json({ ok, node: target.name, path: '/home/core/assets/backup', output: out.slice(-1200) });
+    // cluster-backup.sh refuses while an operator rolls out (e.g. kube-apiserver right after a master was added or removed): say so plainly.
+    const busy = /the ([a-z-]+) operator is progressing/i.exec(out);
+    const error = busy ? `The cluster's backup script refused: the ${busy[1]} operator is still rolling out, and a snapshot taken now would not be reliable. This is normal for 10-20 minutes after a control-plane node joins or leaves. Wait until "oc get co" shows nothing Progressing, then take the snapshot again.`
+                       : `cluster-backup.sh on ${target.name} did not finish: ${out.trim().split(/\r?\n/).slice(-4).join(' | ')}`;
+    res.status(502).json({ ok, error, node: target.name, output: out.slice(-1200) });
   } catch (e) { res.status(e.skip ? 400 : 502).json({ error: e.message }); }
 });
 
