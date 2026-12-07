@@ -525,7 +525,7 @@
   </div>
 
   <div class="banner-title">
-    OpenShift Scaling Tool <span style="font-size:0.72em;font-weight:600;color:#fbbf24;background:#2d1f00;border-radius:999px;padding:0.15rem 0.65rem;vertical-align:middle">v1.26.2</span>
+    OpenShift Scaling Tool <span style="font-size:0.72em;font-weight:600;color:#fbbf24;background:#2d1f00;border-radius:999px;padding:0.15rem 0.65rem;vertical-align:middle">v1.27.0</span>
   </div>
 
   <div class="banner-actions">
@@ -1796,6 +1796,15 @@
           style="background:#2d1f4a;color:#c4b5fd;border:1px solid #5b21b6;border-radius:6px;padding:0.35rem 0.9rem;font-size:0.82rem;cursor:pointer"><span class="cp-num">3</span>Create master image</button>
       </div>
     </div>
+    <div id="cp-jobs-box" style="margin:0 0 0.9rem;padding:0.6rem 0.8rem;background:#0b1424;border:1px solid #1e3a5f;border-radius:8px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap">
+        <strong style="color:#e2e8f0;font-size:0.88rem">&#128203; Control-plane jobs</strong>
+        <button type="button" onclick="cpJobsLoad()" style="background:#14233a;color:#93c5fd;border:1px solid #2563eb;border-radius:6px;padding:0.2rem 0.7rem;font-size:0.78rem;cursor:pointer">&#8635; Refresh</button>
+      </div>
+      <div style="font-size:0.76rem;color:#64748b;margin:0.25rem 0 0.4rem">Steps 4 and 6 run on the server and carry on when this page is closed or the PC sleeps. Re-open a job here to follow it; one that was interrupted by an app restart can be started again with its saved settings and the credentials loaded now.</div>
+      <div id="cp-jobs" style="font-size:0.82rem;color:#94a3b8">Loading&hellip;</div>
+      <pre id="cp-job-log" class="hidden" style="margin:0.5rem 0 0;max-height:22rem;overflow:auto;white-space:pre-wrap;background:#0a0d14;border:1px solid #1e3a5f;border-radius:6px;padding:0.6rem 0.8rem;font-size:0.76rem;color:#cbd5e1"></pre>
+    </div>
     <p style="font-size:0.82rem;color:#64748b;margin:0 0 0.75rem">
       The three fixed control-plane nodes were built by hand and are invisible to the Machine API. New control-plane nodes
       are added <strong style="color:#94a3b8">alongside</strong> them as Machine-API-managed machines (a MachineSet per machine type, like the
@@ -2966,6 +2975,7 @@
 
   function switchNav(target) {
     currentNav = target;
+    if (target === 'controlplane' && typeof cpJobsLoad === 'function') cpJobsLoad();
     // Update nav item active states
     document.querySelectorAll('.nav-item').forEach(n => {
       n.classList.toggle('active', n.dataset.section === target);
@@ -3382,7 +3392,7 @@
 
   async function cpRunFix(fix) {
     if (fix.action === 'prepare')          return (await apiPost('/api/control-plane/prepare', cpBody())).message;
-    if (fix.action === 'restart-approver' || fix.action === 'restart-provider')
+    if (fix.action === 'restart-approver' || fix.action === 'restart-provider' || fix.action === 'ign-server')
                                            return (await apiPost('/api/control-plane/fix', cpBody({ action: fix.action }))).message;
     throw new Error('No automatic fix for this item.');
   }
@@ -3439,6 +3449,90 @@
       cpuFamily: document.getElementById('cp-cpufamily').value, cubeTemplateId: document.getElementById('cp-cube-template').value }), log,
       (msg) => { done.innerHTML = '<strong>&#10003; Done.</strong> ' + escHtml(msg); done.classList.remove('hidden'); cpStatus(); },
       (m) => { err.textContent = m; err.style.display = 'block'; cpUpdateAddButton(); });
+  }
+
+  // ── Control-plane jobs: list, re-attach, cancel, restart ─────────────────────────────────────────────────
+  let cpJobsCache = [], cpJobsTimer = null, cpJobAbort = null;
+  const CP_JOB_COLORS = { running: '#60a5fa', 'running (quiet)': '#fbbf24', done: '#6ee7b7', error: '#f87171', interrupted: '#fbbf24', cancelled: '#94a3b8' };
+  async function cpJobsLoad() {
+    const box = document.getElementById('cp-jobs'); if (!box) return;
+    clearTimeout(cpJobsTimer);
+    let d;
+    try { d = await (await fetch('/api/control-plane/jobs' + (clusterApiUrl ? '?cluster=' + encodeURIComponent(clusterApiUrl) : ''))).json(); }
+    catch (e) { box.innerHTML = '<span style="color:#f87171">Could not read the job list: ' + escHtml(e.message) + '</span>'; return; }
+    cpJobsCache = d.jobs || [];
+    if (!cpJobsCache.length) { box.innerHTML = '<span style="color:#64748b">No control-plane jobs recorded' + (clusterApiUrl ? ' for this cluster' : '') + ' yet.</span>'; return; }
+    const t = ms => ms ? new Date(ms).toLocaleString() : '-';
+    const btn = (c, bg, fg, bd, label) => `<button type="button" onclick="${c}" style="background:${bg};color:${fg};border:1px solid ${bd};border-radius:6px;padding:0.15rem 0.6rem;font-size:0.75rem;cursor:pointer;margin-right:0.3rem">${label}</button>`;
+    box.innerHTML = cpJobsCache.map(j => {
+      const col = CP_JOB_COLORS[j.status] || '#94a3b8';
+      const running = j.status.startsWith('running');
+      const canRestart = !running && ['interrupted', 'error', 'cancelled'].includes(j.status);
+      const cl = clusterApiUrl ? '' : ` &middot; ${escHtml(j.cluster.replace(/^https?:[/][/]/, ''))}`;
+      return `<div style="padding:0.4rem 0;border-top:1px solid #1e2333">
+        <div><span style="color:${col};font-weight:700">${escHtml(j.status)}</span> &middot; <span style="color:#e2e8f0">${escHtml(j.title)}</span>${cl}
+          <span style="color:#64748b"> &middot; started ${t(j.startedAt)} &middot; last activity ${t(j.lastEventAt)}${j.finishedAt ? ' &middot; ended ' + t(j.finishedAt) : ''}</span></div>
+        ${j.lastStep ? `<div style="color:#94a3b8;font-size:0.78rem">&#9656; ${escHtml(j.lastStep)}</div>` : ''}
+        ${j.message ? `<div style="color:${j.status === 'done' ? '#6ee7b7' : '#fca5a5'};font-size:0.78rem">${escHtml(j.message)}</div>` : ''}
+        <div style="margin-top:0.3rem">${btn(`cpJobOpen('${j.id}')`, '#14233a', '#93c5fd', '#2563eb', running ? '&#128065; Follow log' : '&#128196; Show log')}${j.cancellable ? btn(`cpJobCancel('${j.id}')`, '#3b1d1d', '#fca5a5', '#7f1d1d', '&#9632; Cancel') : ''}${canRestart ? btn(`cpJobRestart('${j.id}')`, '#14532d', '#86efac', '#166534', '&#8635; Start again') : ''}</div>
+      </div>`;
+    }).join('');
+    if (cpJobsCache.some(j => j.status.startsWith('running'))) cpJobsTimer = setTimeout(cpJobsLoad, 30000);
+  }
+  async function cpJobOpen(id) {
+    const logEl = document.getElementById('cp-job-log');
+    if (cpJobAbort) cpJobAbort.abort();
+    cpJobAbort = new AbortController();
+    logEl.classList.remove('hidden'); logEl.textContent = '';
+    try {
+      const resp = await fetch('/api/control-plane/jobs/' + encodeURIComponent(id) + '/events', { signal: cpJobAbort.signal });
+      if (!resp.ok || !resp.body) { logEl.textContent = 'Could not open the job log (HTTP ' + resp.status + ').'; return; }
+      const reader = resp.body.getReader(); const dec = new TextDecoder(); let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) !== -1) {
+          const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+          for (const line of chunk.split('\n')) {
+            if (!line.startsWith('data: ')) continue;
+            let ev; try { ev = JSON.parse(line.slice(6)); } catch (_) { continue; }
+            if (ev.type === 'step') logEl.textContent += '▸ ' + ev.label + (ev.status === 'ok' ? '  ✓' : '') + '\n';
+            else if (ev.type === 'log') logEl.textContent += ev.text;
+            else if (ev.type === 'done') logEl.textContent += '\n✓ ' + (ev.message || 'Done') + '\n';
+            else if (ev.type === 'error') logEl.textContent += '\n✗ ' + ev.message + '\n';
+            else if (ev.type === 'jobend' && ev.status === 'interrupted') logEl.textContent += '\n⚠ ' + (ev.message || 'Interrupted') + '\n';
+          }
+          logEl.scrollTop = logEl.scrollHeight;
+        }
+      }
+    } catch (e) { if (e.name !== 'AbortError') logEl.textContent += '\n(log connection lost: ' + e.message + ' - use Follow log again)\n'; }
+    cpJobsLoad();
+  }
+  async function cpJobCancel(id) {
+    if (!confirm('Cancel this job?\n\nIt stops at its next check. Nothing more is deleted; a master that is already being replaced is finished by the ControlPlaneMachineSet on its own.')) return;
+    try { const r = await apiPost('/api/control-plane/jobs/' + encodeURIComponent(id) + '/cancel', {}); alert(r.message || 'Cancel requested.'); }
+    catch (e) { alert('Cancel failed: ' + e.message); }
+    cpJobsLoad();
+  }
+  async function cpJobRestart(id) {
+    const j = cpJobsCache.find(x => x.id === id); if (!j) return;
+    if (!clusterApiUrl || !ocpToken) { alert('Connect to the cluster first (Cluster Connection, or load the .env file), then start the job again.'); return; }
+    if (j.cluster !== clusterApiUrl) { alert('This job belongs to ' + j.cluster + ', but the page is connected to ' + clusterApiUrl + '. Connect to that cluster first.'); return; }
+    const resumes = j.kind === 'change-type' || (j.kind === 'add-indexed' && j.params && j.params.swapRetire);
+    const p = j.params || {};
+    const what = [p.machineType && ('type ' + p.machineType), p.cores && (p.cores + ' cores'), p.ramGiB && (p.ramGiB + ' GiB'), p.cpuFamily, p.count && ('count ' + p.count), p.node].filter(Boolean).join(', ');
+    if (!confirm('START AGAIN: ' + j.title + (what ? ' (' + what + ')' : '') + '\n\n' +
+      (resumes ? 'It picks up where it stopped: a master already being replaced is finished first, then the rest one at a time.'
+               : 'It runs from the beginning; its own checks refuse anything that is no longer allowed.') +
+      '\n\nThe saved settings and confirmations from ' + new Date(j.startedAt).toLocaleString() + ' are used with the credentials loaded now. Continue?')) return;
+    const logEl = document.getElementById('cp-job-log');
+    if (cpJobAbort) cpJobAbort.abort();
+    setTimeout(cpJobsLoad, 1500);
+    await cpStream('/api/control-plane/' + j.kind, cpBody(Object.assign({}, p)), logEl,
+      (msg) => { logEl.textContent += '\n✓ ' + msg + '\n'; cpJobsLoad(); cpStatus(); },
+      (m) => { logEl.textContent += '\n✗ ' + m + '\n'; cpJobsLoad(); });
   }
 
   async function cpStatus() {

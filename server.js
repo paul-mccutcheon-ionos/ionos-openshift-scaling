@@ -19,6 +19,8 @@ const { requireFields, durMinutes, pemNorm, shortHash, decodeDataUrl, encodeData
 const httpLib = require('./lib/http');
 // SSE streams of the install wizard also feed the install-run journal (a reloaded page re-attaches to the running phase).
 function makeSseHelpers(res) {
+  const job = res.locals && res.locals.cpJob;
+  if (job) { job.sse = true; return httpLib.makeSseHelpers(res, { run: job, onEvent: cpJobEvent, onFinish: cpJobFinish }); }
   return httpLib.makeSseHelpers(res, { run: res.locals && res.locals.ncwRun, onEvent: ncwRunEvent, onFinish: ncwRunFinish });
 }
 
@@ -336,6 +338,42 @@ async function ignLocation(conn) {
   }
   return (conn._ignLoc = IGN_LOCATIONS[0]);
 }
+// Is the Ignition stub directory really served over HTTP? The file can be there while nothing serves it: ocp1's :8080 server
+// was a hand-started process that did not come back after the management VM restarted, and a new master then waited in
+// Ignition for ever (6 Dec 2026). Checked on the host's private addresses, since nodes fetch it over the cluster LAN.
+async function ignServeState(conn) {
+  const loc = await ignLocation(conn);
+  const r = await sshRunScript(conn, `for ip in $(hostname -I) 127.0.0.1; do printf '%s=%s ' "$ip" "$(curl -s -m4 -o /dev/null -w '%{http_code}' http://$ip:${loc.port}/master.ign 2>/dev/null || true)"; done`);
+  const codes = Object.fromEntries(String(r.stdout || '').trim().split(/\s+/).filter(Boolean).map(x => x.split('=')));
+  const priv = Object.keys(codes).filter(ip => /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip));
+  const okAddr = priv.find(ip => codes[ip] === '200') || null;
+  return { ...loc, codes, okAddr, ok: !!okAddr, detail: Object.entries(codes).map(([ip, c]) => `${ip}:${loc.port} → ${c === '000' ? 'no answer' : 'HTTP ' + c}`).join(', ') };
+}
+// Serve /root/ignition-serve on :8080 from a systemd unit (starts at boot, restarts on failure). Only for the :8080 location;
+// the :80 location is Apache's docroot, which is already a service.
+async function ignServeEnsure(conn) {
+  const loc = await ignLocation(conn);
+  if (loc.port !== 8080) throw new Error(`The Ignition files are in ${loc.dir}, served by the web server on :${loc.port}; start that service on the management host.`);
+  const unit = ['[Unit]', 'Description=Serve OpenShift Ignition stubs to new nodes (written by the IONOS OpenShift Scaling Tool)',
+    'After=network-online.target', 'Wants=network-online.target', '', '[Service]',
+    `ExecStart=/usr/bin/python3 -m http.server ${loc.port} --directory ${loc.dir}`, 'Restart=always', 'RestartSec=5', '', '[Install]', 'WantedBy=multi-user.target', ''].join('\n');
+  await sshRunScript(conn, ['set -e',
+    `echo '${Buffer.from(unit).toString('base64')}' | base64 -d > /etc/systemd/system/ignition-serve.service`,
+    // a hand-started server still holding the port would make the unit fail to bind
+    `pids=$(ss -ltnpH "sport = :${loc.port}" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); [ -n "$pids" ] && ! systemctl is-active -q ignition-serve && kill $pids || true`,
+    'systemctl daemon-reload', 'systemctl enable ignition-serve.service >/dev/null 2>&1', 'systemctl restart ignition-serve.service', 'sleep 2',
+    `command -v firewall-cmd >/dev/null && firewall-cmd -q --query-port=${loc.port}/tcp || { command -v firewall-cmd >/dev/null && firewall-cmd -q --add-port=${loc.port}/tcp && firewall-cmd -q --permanent --add-port=${loc.port}/tcp; } || true`].join('\n'));
+  return ignServeState(conn);
+}
+// Refuse to create a control-plane node while its Ignition stub is not served: it would never join.
+async function cpIgnGuard(ctx, log) {
+  let st;
+  try { st = await withMgmtSsh(ctx, conn => ignServeState(conn)); }
+  catch (e) { if (e.skip) { log && log('Note: management host SSH details not supplied - cannot check that master.ign is served.\n'); return; } throw new Error('Could not check that master.ign is served on the management host: ' + e.message); }
+  if (!st.ok) throw new Error(`master.ign is not served over HTTP on the management host (${st.detail}). A new control-plane node would wait in Ignition for ever. Run "Check readiness" and use its fix "Serve the Ignition files", then start again.`);
+  log && log(`master.ign is served on ${st.okAddr}:${st.port}\n`);
+}
+
 const IGN_BACKUP_DIR = '/root/ign-backups';          // outside the HTTP docroot on purpose
 const MIN_PROVISION_MINUTES = 30;                    // IONOS VM + volume + image boot can take 15–20 min
 
@@ -873,6 +911,7 @@ async function cpAbortFailedCreate(ctx, setName, previousReplicas) {
 }
 
 // Readiness checks: 'block' stops the Add button, 'warn' is shown but does not stop it.
+const CP_FIX_IGNSERVE = { action: 'ign-server', label: 'Serve the Ignition files', confirm: 'Run a small web server for the Ignition stub directory on the management host as a systemd service (ignition-serve.service, starts at boot), and open its port in firewalld if needed.' };
 const CP_FIX_PREPARE = { action: 'prepare', label: 'Create master.ign now', confirm: 'Create (or refresh) /root/ignition-serve/master.ign on the management host from the worker stub: same CA, merges /config/master, with the IONOS default-route script.' };
 const CP_FIX_IMAGE   = { action: 'create-image', label: 'Create the master image', confirm: null };
 async function cpChecks(ctx, g) {
@@ -950,6 +989,16 @@ async function cpChecks(ctx, g) {
                       : `The management host could not be checked: ${e.message}\nCheck that the host is reachable over SSH, that the key is right, and that the Ignition files are in one of: ${IGN_LOCATIONS.map(l => l.dir).join(', ')}. If worker.ign is missing there, the master stub cannot be derived from it.` });
   }
 
+  // management host: are the stubs really served? (the file existing is not enough)
+  try {
+    const st = await withMgmtSsh(ctx, conn => ignServeState(conn));
+    add('ign-http', `Ignition stubs served over HTTP (:${st.port})`, st.ok ? 'ok' : 'block',
+      st.ok ? `master.ign answers HTTP 200 on ${st.okAddr}:${st.port}.` : `Nothing serves ${st.dir} on :${st.port} (${st.detail}). New nodes would wait in Ignition for ever.`,
+      st.ok ? undefined : CP_FIX_IGNSERVE);
+  } catch (e) {
+    if (!e.skip) add('ign-http', 'Ignition stubs served over HTTP', 'warn', 'Could not check: ' + e.message);
+  }
+
   // master boot image
   let images = { images: [] };
   if (ctx.ionos) {
@@ -987,6 +1036,108 @@ async function cpGatewayFor(ctx, explicit) {
   if (g) return g;
   throw new Error('Cannot determine the private LAN gateway: this cluster has no MachineConfig 99-worker-ionos-default-route and no gateway was supplied (set OCP_BOOTSTRAP_GATEWAY in .env).');
 }
+
+// ── Control-plane jobs ───────────────────────────────────────────────────────────────────────────────────────────
+// The long control-plane steps run on the server and keep running when the browser goes away (sleep, reload, PC restart).
+// Each run is a job: kept in memory with its event history (a reloaded page re-attaches to it) and journaled in
+// data/cp-jobs.json without secrets, so after an app restart the page shows it as interrupted and can start it again with
+// the saved settings and the credentials currently loaded in the page. One job per cluster at a time.
+const CP_JOB_FILE = path.join(__dirname, 'data', 'cp-jobs.json');
+const CP_JOB_KINDS = { 'add': 'Add control-plane node (MachineSet)', 'add-indexed': 'Add control-plane node', 'change-type': 'Change the control-plane type', 'retire': 'Retire a control-plane node' };
+const CP_JOB_CANCELLABLE = new Set(['change-type']);
+const CP_JOB_SECRET_KEYS = /token|key|passphrase|password|secret|kubeconfig/i;
+const CP_JOB_STALE_MS = 30 * 60000;
+const CP_JOB_KEEP = 30, CP_JOB_TAIL = 400;
+let cpJobList = [];
+try {
+  cpJobList = JSON.parse(fs.readFileSync(CP_JOB_FILE, 'utf8'));
+  for (const j of cpJobList) if (j.status === 'running') { j.status = 'interrupted'; j.message = 'The app restarted while this job was running. Start it again: it picks up where it stopped.'; }
+} catch (_) { cpJobList = []; }
+let cpJobSaveTimer = null;
+function cpJobSave() {
+  try {
+    const out = cpJobList.slice(0, CP_JOB_KEEP).map(j => ({ ...cpJobView(j), events: j.events.slice(-CP_JOB_TAIL) }));
+    fs.mkdirSync(path.dirname(CP_JOB_FILE), { recursive: true });
+    fs.writeFileSync(CP_JOB_FILE, JSON.stringify(out, null, 1), { mode: 0o600 });
+  } catch (e) { console.error('[cp-jobs] could not persist:', e.message); }
+}
+function cpJobSaveSoon() { if (!cpJobSaveTimer) cpJobSaveTimer = setTimeout(() => { cpJobSaveTimer = null; cpJobSave(); }, 5000); }
+function cpJobView(j) {
+  const live = !!j.listeners;
+  const status = j.status === 'running' && live && Date.now() - j.lastEventAt > CP_JOB_STALE_MS * 4 ? 'running (quiet)' : j.status;
+  return { id: j.id, kind: j.kind, title: CP_JOB_KINDS[j.kind] || j.kind, cluster: j.cluster, status, startedAt: j.startedAt, lastEventAt: j.lastEventAt,
+           finishedAt: j.finishedAt || null, message: j.message || null, params: j.params, live, cancellable: CP_JOB_CANCELLABLE.has(j.kind) && j.status === 'running',
+           cancelled: !!j.cancelled, lastStep: (j.events.filter(e => e.type === 'step').slice(-1)[0] || {}).label || null };
+}
+function cpJobEvent(job, obj) {
+  job.lastEventAt = Date.now();
+  job.events.push(obj);
+  if (job.events.length > 3000) { const i = job.events.findIndex(e => e.type === 'log'); job.events.splice(i >= 0 ? i : 0, 1); }
+  for (const l of job.listeners || []) { try { l.write(`data: ${JSON.stringify(obj)}\n\n`); } catch (_) {} }
+  cpJobSaveSoon();
+}
+function cpJobFinish(job, status, message) {
+  if (job.status !== 'running') return;
+  job.status = job.cancelled && status === 'error' ? 'cancelled' : status;
+  job.message = message || null; job.finishedAt = Date.now();
+  for (const l of job.listeners || []) { try { l.end(); } catch (_) {} }
+  if (job.listeners) job.listeners.clear();
+  cpJobSave();
+}
+app.use('/api/control-plane', (req, res, next) => {
+  if (req.method !== 'POST') return next();
+  const kind = req.path.replace(/^[/]+|[/]+$/g, '');
+  if (!CP_JOB_KINDS[kind]) return next();
+  const b = req.body || {};
+  const cluster = String(b.clusterApiUrl || '').trim();
+  if (!cluster) return next();
+  const busy = cpJobList.find(j => j.cluster === cluster && j.status === 'running' && j.listeners);
+  if (busy && !b.cpJobForce) {
+    return res.status(409).json({ running: true, job: cpJobView(busy),
+      error: `"${CP_JOB_KINDS[busy.kind]}" is still running on the server for this cluster (started ${new Date(busy.startedAt).toLocaleString()}). Open it in "Control-plane jobs" to follow or cancel it.` });
+  }
+  if (busy) { busy.cancelled = true; cpJobFinish(busy, 'error', 'Superseded by a new job.'); }
+  const params = {};
+  for (const [k, v] of Object.entries(b)) if (!CP_JOB_SECRET_KEYS.test(k) && k !== 'cpJobForce') params[k] = v;
+  const job = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), kind, cluster, params, status: 'running',
+                startedAt: Date.now(), lastEventAt: Date.now(), events: [], listeners: new Set(), cancelled: false, sse: false };
+  cpJobList.unshift(job);
+  cpJobList = cpJobList.slice(0, CP_JOB_KEEP);
+  res.locals.cpJob = job;
+  // a request refused before it streamed (missing input, failed confirmation) is not a job
+  const drop = () => { if (!job.sse) { cpJobList = cpJobList.filter(j => j !== job); } };
+  res.on('finish', drop); res.on('close', drop);
+  cpJobSave();
+  next();
+});
+app.get('/api/control-plane/jobs', (req, res) => {
+  const cluster = String(req.query.cluster || '').trim();
+  res.json({ jobs: cpJobList.filter(j => !cluster || j.cluster === cluster).slice(0, 15).map(cpJobView) });
+});
+// Re-attach: replay the job's events, then follow it live while it runs.
+app.get('/api/control-plane/jobs/:id/events', (req, res) => {
+  const job = cpJobList.find(j => j.id === req.params.id);
+  if (!job) return res.status(404).json({ error: 'No such job.' });
+  res.setHeader('Content-Type', 'text/event-stream'); res.setHeader('Cache-Control', 'no-cache'); res.setHeader('Connection', 'keep-alive'); res.flushHeaders();
+  for (const e of job.events) res.write(`data: ${JSON.stringify(e)}\n\n`);
+  if (job.status === 'running' && job.listeners) {
+    job.listeners.add(res);
+    const ka = setInterval(() => { try { res.write(': keepalive\n\n'); } catch (_) {} }, 15000);
+    res.on('close', () => { clearInterval(ka); job.listeners.delete(res); });
+  } else {
+    res.write(`data: ${JSON.stringify({ type: 'jobend', status: job.status, message: job.message })}\n\n`);
+    res.end();
+  }
+});
+app.post('/api/control-plane/jobs/:id/cancel', (req, res) => {
+  const job = cpJobList.find(j => j.id === req.params.id);
+  if (!job) return res.status(404).json({ error: 'No such job.' });
+  if (job.status !== 'running') return res.json({ ok: true, message: `The job is already ${job.status}.` });
+  if (!CP_JOB_CANCELLABLE.has(job.kind)) return res.status(400).json({ error: 'This step cannot be stopped part-way; it ends at its own checks.' });
+  job.cancelled = true;
+  cpJobEvent(job, { type: 'log', text: `Cancel requested at ${new Date().toLocaleString()}: stopping at the next check (nothing more is deleted; a Machine already being replaced is left to the ControlPlaneMachineSet).\n` });
+  res.json({ ok: true, message: 'Cancel requested: the job stops at its next check (within about 30 s).' });
+});
 
 app.post('/api/control-plane/status', async (req, res) => {
   if (!req.body.clusterApiUrl || !req.body.ocpToken) return res.status(400).json({ error: 'clusterApiUrl and ocpToken are required.' });
@@ -1034,6 +1185,11 @@ app.post('/api/control-plane/fix', async (req, res) => {
   const restart = name => ocpPatch(ctx.apiUrl, `/apis/apps/v1/namespaces/${MAPI_NS}/deployments/${name}`, ctx.token,
     { spec: { template: { metadata: { annotations: { 'kubectl.kubernetes.io/restartedAt': new Date().toISOString() } } } } });
   try {
+    if (req.body.action === 'ign-server') {
+      const st = await withMgmtSsh(ctx, conn => ignServeEnsure(conn));
+      if (!st.ok) return res.status(502).json({ error: `Started ignition-serve.service, but master.ign still does not answer (${st.detail}).` });
+      return res.json({ ok: true, message: `ignition-serve.service is running and enabled at boot: master.ign answers on ${st.okAddr}:${st.port}.` });
+    }
     if (req.body.action === 'restart-provider') {
       await restart('ionos-machine-api-provider');
       return res.json({ ok: true, message: 'Restarted the Machine API provider. Give it a minute, then check again.' });
@@ -1376,6 +1532,7 @@ app.post('/api/control-plane/add-indexed', async (req, res) => {
     if (!work.length) throw new Error(`All three indexed control-plane Machines (${infra}-master-0/1/2) already exist. To move them to another machine type, use "4d Change the type of a managed control plane".`);
     const extra = swap ? (resume.length ? 0 : 1) : count;
     if (g.masters.length + extra > CP_MAX_MEMBERS) throw new Error(`Would exceed ${CP_MAX_MEMBERS} control-plane nodes (${g.masters.length} now + ${extra}).`);
+    await cpIgnGuard(ctx, log);
     step(`Cluster ready - infrastructure name ${infra}, ` + (resume.length ? `resuming index ${resume.join(', ')}, ` : '') + `free indexes ${free.join(', ') || 'none'}`, 'ok');
 
     // placement policy: identical on every machine, resolved per index by the provider
@@ -1518,7 +1675,9 @@ app.post('/api/control-plane/change-type', async (req, res) => {
   const ctx = postUpgradeCtx(b);
   const A = ctx.apiUrl, T = ctx.token;
   const sleep = ms => new Promise(r => setTimeout(r, ms));
-  let closed = false; res.on('close', () => { closed = true; });
+  // The job keeps running when the browser goes away; only "Cancel" in Control-plane jobs stops it.
+  const cpJob = res.locals.cpJob;
+  const stopped = () => !!(cpJob && cpJob.cancelled);
   try {
     step('Checking the cluster and its ControlPlaneMachineSet…', 'working');
     const g = await cpRetry(() => cpGather(ctx));
@@ -1574,6 +1733,7 @@ app.post('/api/control-plane/change-type', async (req, res) => {
     const same = cur.serverType === value.serverType && cur.instanceType === instanceType && (cur.templateUuid || null) === value.templateUuid && cur.image === imageId
       && (cur.cpuFamily || null) === value.cpuFamily;
     step(`Cluster ready - ${g.masters.length} masters, CPMS Active (OnDelete)`, 'ok');
+    await cpIgnGuard(ctx, log);
     log(`Now:    ${cur.serverType} ${cur.instanceType}${cur.cpuFamily ? ' ' + cur.cpuFamily : ''} (${cur.cores} vCPU / ${Math.round((cur.ram || 0) / 1024)} GiB, ${cur.disk?.size} GB ${cur.disk?.type})\n`);
     log(`Target: ${spec.serverType} ${instanceType}${spec.cpuFamily ? ' ' + spec.cpuFamily : ''} (${spec.cores} vCPU / ${Math.round(spec.ramMB / 1024)} GiB, ${spec.diskGB} GB ${spec.diskType})${spec.templateName ? ' - ' + spec.templateName : ''}\n`);
     if (!same) {
@@ -1592,18 +1752,20 @@ app.post('/api/control-plane/change-type', async (req, res) => {
     };
     const settle = async (label, minutes) => {
       let ok = 0; const until = Date.now() + minutes * 60000;
-      while (Date.now() < until && !closed) { ok = (await healthy().catch(() => false)) ? ok + 1 : 0; if (ok >= 4) return; await sleep(30000); }
+      while (Date.now() < until && !stopped()) { ok = (await healthy().catch(() => false)) ? ok + 1 : 0; if (ok >= 4) return; await sleep(30000); }
+      if (stopped()) throw new Error('Cancelled.');
       throw new Error(`${label}: the control plane did not become healthy (3 Ready masters, 3 etcd members, etcd and kube-apiserver settled) within ${minutes} min. Nothing further was deleted.`);
     };
     const needGiB = Number(spec.diskGB) || 0;
     const waitStorage = async label => {
       const until = Date.now() + 120 * 60000; let said = false;
-      while (Date.now() < until && !closed) {
+      while (Date.now() < until && !stopped()) {
         const h = await ionosStorageHeadroom(ctx.ionos.token).catch(() => null);
         if (!h || !needGiB || h.freeGiB >= needGiB + 5) { if (h) log(`  contract storage: ${h.freeGiB} GiB free of ${h.limitGiB} GiB (one new node needs ${needGiB} GiB)\n`); return; }
         if (!said) { log(`  ${label}: waiting for contract storage - ${h.freeGiB} GiB free, ${needGiB} GiB needed (another replacement in the same contract may be running)…\n`); said = true; }
         await sleep(60000);
       }
+      if (stopped()) throw new Error('Cancelled.');
       throw new Error(`${label}: no room for one more ${needGiB} GiB node in the contract storage limit after 2 h. Nothing was deleted.`);
     };
 
@@ -1614,13 +1776,14 @@ app.post('/api/control-plane/change-type', async (req, res) => {
 
     const replaced = [];
     for (const name of [...inFlight, ...todo]) {
-      if (closed) break;
+      if (stopped()) throw new Error('Cancelled before the next machine.');
       const label = `${name}`;
       const already = inFlight.includes(name);
       if (!already) {
         step(`${label}: waiting for a healthy control plane…`, 'working');
         await settle(label, 60);
         await waitStorage(label);
+        await cpIgnGuard(ctx, log);
         step(`${label}: deleting the Machine (the ControlPlaneMachineSet creates its replacement)`, 'working');
         await cpRetry(() => ocpDelete(A, `${CP_MACHINES}/${name}`, T).catch(e => { if (e.status === 404) return null; throw e; }));
       }
@@ -1628,7 +1791,7 @@ app.post('/api/control-plane/change-type', async (req, res) => {
       const startMs = Date.now(), until = startMs + 120 * 60000;
       const seen = new Set(); const say = (k, t) => { if (!seen.has(k)) { seen.add(k); log(t + '\n'); } };
       let gone = false, polls = 0;
-      while (Date.now() < until && !closed) {
+      while (Date.now() < until && !stopped()) {
         await sleep(30000); polls++;
         try { await ocpGet(A, `${CP_MACHINES}/${name}`, T); }
         catch (e) { if (e.status === 404) { gone = true; break; } continue; }   // only an explicit 404 counts as gone (an API hiccup does not)
@@ -1639,6 +1802,7 @@ app.post('/api/control-plane/change-type', async (req, res) => {
           if (why) say('rej:' + why, `  IONOS rejected the new VM: ${why} The provider retries every few minutes; the old master stays until the new one has joined.`);
         }
       }
+      if (!gone && stopped()) throw new Error(`Cancelled while ${label} was being replaced: its Machine is already deleting, so the ControlPlaneMachineSet finishes that replacement by itself. Start the job again to follow it.`);
       if (!gone) throw new Error(`${label}: the old machine was still there after 2 h (its replacement did not join etcd). Nothing else was deleted - check the new machine and the provider log.`);
       step(`${label}: replaced`, 'ok');
       await settle(`after ${label}`, 60);
