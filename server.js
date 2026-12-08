@@ -7041,6 +7041,24 @@ app.post('/api/new-cluster/create-infra', async (req, res) => {
     const kaTimer = setInterval(() => log('  Still provisioning...\n'), 30000);
     try {
       await ionosWaitAvailable(`/datacenters/${dcId}`, ionosToken, 900000);
+      // The datacenter can read AVAILABLE while a server it holds is still BUSY being built, and right after creation a
+      // server's volumes sub-collection can answer 404 for minutes (seen 8 Dec on de/fra/2: control-0's volumes 404'd
+      // while the management VM was still being provisioned). So wait for every server itself, tolerating 404.
+      const waitIds = [...(mgmtSrvId ? [['management VM', mgmtSrvId]] : []), ...cpSrvIds.map((c, i) => [`control-${i}`, c.id])];
+      for (const [label, id] of waitIds) {
+        const deadline = Date.now() + 1200000;
+        for (;;) {
+          let st = '';
+          try {
+            const s = await ionosGet(`/datacenters/${dcId}/servers/${id}?depth=2`, ionosToken);
+            const volsOk = (s.entities?.volumes?.items || []).length > 0 && s.entities.volumes.items.every(v => v.metadata?.state === 'AVAILABLE');
+            st = s.metadata?.state === 'AVAILABLE' && volsOk ? 'ok' : `${s.metadata?.state || '?'}${volsOk ? '' : ', volume not ready'}`;
+          } catch (e) { if (!/404/.test(e.message || '')) throw e; st = 'not visible yet (404)'; }
+          if (st === 'ok') break;
+          if (Date.now() > deadline) throw new Error(`${label} (${id}) is still ${st} after 20 minutes`);
+          await new Promise(r => setTimeout(r, 10000));
+        }
+      }
     } finally { clearInterval(kaTimer); }
     log('  All VMs AVAILABLE\n');
     step('Provision VMs (Dedicated Core: 5–10 min)', 'done');
