@@ -525,7 +525,7 @@
   </div>
 
   <div class="banner-title">
-    OpenShift Scaling Tool <span style="font-size:0.72em;font-weight:600;color:#fbbf24;background:#2d1f00;border-radius:999px;padding:0.15rem 0.65rem;vertical-align:middle">v1.27.1</span>
+    OpenShift Scaling Tool <span style="font-size:0.72em;font-weight:600;color:#fbbf24;background:#2d1f00;border-radius:999px;padding:0.15rem 0.65rem;vertical-align:middle">v1.28.0</span>
   </div>
 
   <div class="banner-actions">
@@ -2584,8 +2584,8 @@
               <div style="font-size:0.82rem;color:#94a3b8;margin-bottom:0.5rem"><strong style="color:#cbd5e1">Placement (availability zones)</strong> &mdash; a site normally has three storage zones. Servers can only be in Zone 1 or Zone 2; storage volumes can also use Zone 3.</div>
               <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:0.75rem">
                 <label style="display:flex;flex-direction:column;gap:0.3rem;font-size:0.85rem;color:#94a3b8">
-                  Server zone (all 3 VMs)
-                  <select id="ncw-cp-server-zone" style="background:#0b1e45;border:1px solid #1e3a5f;color:#e2e8f0;border-radius:6px;padding:0.5rem 0.75rem;font-size:0.85rem"><option value="AUTO">Auto (IONOS chooses)</option><option value="ZONE_1">Zone 1</option><option value="ZONE_2">Zone 2</option></select>
+                  Server zone (control VMs)
+                  <select id="ncw-cp-server-zone" style="background:#0b1e45;border:1px solid #1e3a5f;color:#e2e8f0;border-radius:6px;padding:0.5rem 0.75rem;font-size:0.85rem"><option value="AUTO">Auto (IONOS chooses)</option><option value="ZONE_1">Zone 1 (all 3)</option><option value="ZONE_2">Zone 2 (all 3)</option><option value="ALTERNATE">Alternate: Zone 1 / 2 / 1</option></select>
                 </label>
                 <label class="ncw-cp-dz" style="display:flex;flex-direction:column;gap:0.3rem;font-size:0.85rem;color:#94a3b8">
                   control-0 storage zone
@@ -6509,7 +6509,7 @@ document.getElementById('frankfurt-diversity-panel').style.display = isIonos ? '
         c.controlServerType === 'VCPU' ? `Control Plane:     3× vCPU (shared cores)` : `Control Plane:     3× Dedicated Core (${c.cpuFamily || 'AMD_EPYC'})`,
         `                   ${c.controlCores || 8} cores / ${c.controlRamGB || 16} GB RAM / ${c.controlDiskGB || 600} GB ${c.controlServerType === 'VCPU' ? 'Balanced' : 'Performance'} SSD`,
       ]),
-      `Placement:         servers ${c.controlServerZone || 'AUTO'}` + (c.controlServerType === 'CUBE' ? '' : `; storage control-0/1/2 → ${(c.controlDiskZones || ['AUTO', 'AUTO', 'AUTO']).join(' / ')}`),
+      `Placement:         servers ${c.controlServerZone === 'ALTERNATE' ? 'control-0/1/2 in ZONE_1 / ZONE_2 / ZONE_1' : (c.controlServerZone || 'AUTO')}` + (c.controlServerType === 'CUBE' ? '' : `; storage control-0/1/2 → ${(c.controlDiskZones || ['AUTO', 'AUTO', 'AUTO']).join(' / ')}`),
       `Management host:  vCPU ${c.mgmtCores || 4} cores / ${c.mgmtRamGB || 8} GB RAM / ${c.mgmtDiskGB || 50} GB Balanced SSD`,
       ``,
       c.workerType === 'CUBE'

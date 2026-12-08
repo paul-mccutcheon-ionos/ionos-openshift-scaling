@@ -6826,7 +6826,9 @@ app.post('/api/new-cluster/create-infra', async (req, res) => {
   // volume (ZONE_1 / ZONE_2 / ZONE_3 / AUTO). Cube storage is DAS, part of the server, so it has no zone of its own.
   const cpServerZone = controlServerZone || 'AUTO';
   const cpDiskZones  = [0, 1, 2].map(i => (Array.isArray(controlDiskZones) && controlDiskZones[i]) || 'AUTO');
-  if (!SERVER_ZONES.includes(cpServerZone)) { fail(`Invalid control-plane server zone "${cpServerZone}" (use ${SERVER_ZONES.join(', ')}).`); return; }
+  // ALTERNATE: control-0 and control-2 in Zone 1, control-1 in Zone 2 (two zones, so one of them must hold two masters).
+  if (cpServerZone !== 'ALTERNATE' && !SERVER_ZONES.includes(cpServerZone)) { fail(`Invalid control-plane server zone "${cpServerZone}" (use ${SERVER_ZONES.join(', ')} or ALTERNATE).`); return; }
+  const cpServerZones = [0, 1, 2].map(i => cpServerZone === 'ALTERNATE' ? (i % 2 ? 'ZONE_2' : 'ZONE_1') : cpServerZone);
   const badDz = cpDiskZones.find(z => !DISK_ZONES.includes(z));
   if (badDz) { fail(`Invalid control-plane storage zone "${badDz}" (use ${DISK_ZONES.join(', ')}).`); return; }
 
@@ -6991,7 +6993,7 @@ app.post('/api/new-cluster/create-infra', async (req, res) => {
       : `Create 3 control plane VMs (${controlCores}C / ${controlRamGB} GB / ${controlDiskGB} GB)`;
     step(cpStepLabel, 'running');
     log(isCubeControlPlane ? `Cube template: ${controlTemplateId}\n` : isVcpuControlPlane ? 'Server type: vCPU (shared cores), Balanced SSD volumes\n' : `CPU family: ${resolvedCpuFamily}\n`);
-    log(`Placement: servers in ${cpServerZone}` + (isCubeControlPlane ? ' (Cube storage is DAS, no separate storage zone)\n'
+    log(`Placement: servers control-0/1/2 in ${cpServerZones.join(' / ')}` + (isCubeControlPlane ? ' (Cube storage is DAS, no separate storage zone)\n'
       : `; volumes control-0/1/2 in ${cpDiskZones.join(' / ')}\n`));
     const cpKaTimer = setInterval(() => log('  Still waiting on IONOS Cloud API...\n'), 15000);
     let cpSrvIds;
@@ -7005,14 +7007,14 @@ app.post('/api/new-cluster/create-infra', async (req, res) => {
           // with no explicit size (the template fixes it).
           const srv = await ionosPost(`/datacenters/${dcId}/servers`, ionosToken, {
             properties: isCubeControlPlane
-              ? { name: `${clusterName}-control-${i}`, type: 'CUBE', templateUuid: controlTemplateId, availabilityZone: cpServerZone }
+              ? { name: `${clusterName}-control-${i}`, type: 'CUBE', templateUuid: controlTemplateId, availabilityZone: cpServerZones[i] }
               : {
                   name: `${clusterName}-control-${i}`,
                   cores:     parseInt(controlCores, 10),
                   ram:       parseInt(controlRamGB, 10) * 1024,
                   ...(isVcpuControlPlane ? {} : { cpuFamily: resolvedCpuFamily }),
                   type:      isVcpuControlPlane ? 'VCPU' : 'ENTERPRISE',
-                  availabilityZone: cpServerZone
+                  availabilityZone: cpServerZones[i]
                 },
             entities: {
               volumes: { items: [{ properties: isCubeControlPlane
