@@ -8,6 +8,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Overpass:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
+    .ncw-req-missing { border-color:#ef4444 !important; box-shadow:0 0 0 1px #ef4444; }
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
     body {
@@ -525,7 +526,7 @@
   </div>
 
   <div class="banner-title">
-    OpenShift Scaling Tool <span style="font-size:0.72em;font-weight:600;color:#fbbf24;background:#2d1f00;border-radius:999px;padding:0.15rem 0.65rem;vertical-align:middle">v1.28.0</span>
+    OpenShift Scaling Tool <span style="font-size:0.72em;font-weight:600;color:#fbbf24;background:#2d1f00;border-radius:999px;padding:0.15rem 0.65rem;vertical-align:middle">v1.28.1</span>
   </div>
 
   <div class="banner-actions">
@@ -2385,7 +2386,7 @@
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.85rem">
             <label style="display:flex;flex-direction:column;gap:0.3rem;font-size:0.85rem;color:#94a3b8">
               IONOS VDC Name
-              <input id="ncw-vdc-name" type="text" placeholder="My OpenShift Cluster" style="background:#0b1e45;border:1px solid #1e3a5f;color:#e2e8f0;border-radius:6px;padding:0.5rem 0.75rem;font-size:0.85rem">
+              <input id="ncw-vdc-name" type="text" placeholder="Filled in from the cluster name and location, e.g. OpenShift-ocp1-FRA2" style="background:#0b1e45;border:1px solid #1e3a5f;color:#e2e8f0;border-radius:6px;padding:0.5rem 0.75rem;font-size:0.85rem">
             </label>
             <div style="display:flex;flex-direction:column;gap:0.3rem;font-size:0.85rem;color:#94a3b8">
               <span id="ncw-vdc-location-label">VDC Location</span>
@@ -4019,6 +4020,7 @@ Type the node name (${short}) to continue:`);
   const ncwEnvPending = {};
   let ncwUploadedEnvText = '';   // the .env file the user loaded, kept so the finished cluster's env file can be built from it
   function ncwApplyEnvPending() {
+    setTimeout(() => { ncwSyncVdcName(); ncwMarkRequired(); }, 0);
     const verSel = document.getElementById('ncw-ocp-version');
     if (ncwEnvPending.version && verSel) {
       const o = [...verSel.options].find(o => o.value === ncwEnvPending.version || o.value.startsWith(ncwEnvPending.version + '.'));
@@ -6486,6 +6488,7 @@ document.getElementById('frankfurt-diversity-panel').style.display = isIonos ? '
     document.getElementById('ncw-btn-next').innerHTML =
       ncwStep === NCW_TOTAL_STEPS - 1 ? '&#128640; Start Installation' : 'Next &#8594;';
     if (ncwStep === NCW_TOTAL_STEPS - 1) ncwBuildReview();
+    ncwSyncVdcName(); ncwMarkRequired();
     // Location-dependent lists must match the chosen VDC location even when the token was
     // loaded from .env (no 'change' event fired). E.g. de/fra/1 has no AMD_EPYC.
     if (ncwStep === 1) ncwLoadMgmtImages();
@@ -6569,7 +6572,7 @@ document.getElementById('frankfurt-diversity-panel').style.display = isIonos ? '
         ncwConfig.clusterName    = document.getElementById('ncw-cluster-name').value.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
         ncwConfig.baseDomain     = document.getElementById('ncw-base-domain').value.trim();
         ncwConfig.ocpVersion     = document.getElementById('ncw-ocp-version').value;
-        ncwConfig.vdcName        = document.getElementById('ncw-vdc-name').value.trim();
+        ncwConfig.vdcName        = document.getElementById('ncw-vdc-name').value.trim() || ncwDefaultVdcName();
         ncwConfig.vdcLocation    = document.getElementById('ncw-vdc-location').value;
         const imgSel             = document.getElementById('ncw-mgmt-image');
         ncwConfig.mgmtImageId    = imgSel?.value || '';
@@ -7239,6 +7242,50 @@ document.getElementById('frankfurt-diversity-panel').style.display = isIonos ? '
     const token = document.getElementById('ncw-ionos-token').value.trim() || ncwConfig.ionosToken || '';
     if (token) { ncwLoadMgmtImages(); ncwLoadCpuFamilies(); }
   });
+
+  // Default VDC name, the convention of the existing clusters: OpenShift-<cluster>-<SITE>, where SITE is the location's
+  // city code plus its number (de/fra/2 -> FRA2, de/fra/1 -> FRA1, gb/bhx -> BHX). It follows the cluster name and
+  // location until the user types a name of their own.
+  function ncwDefaultVdcName() {
+    const cluster = document.getElementById('ncw-cluster-name').value.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+    if (!cluster) return '';
+    const parts = (document.getElementById('ncw-vdc-location').value || '').split('/');
+    const site = ((parts[1] || '') + (parts[2] || '')).toUpperCase();
+    return `OpenShift-${cluster}${site ? '-' + site : ''}`;
+  }
+  let ncwVdcAutoValue = '';
+  function ncwSyncVdcName() {
+    const el = document.getElementById('ncw-vdc-name');
+    const cur = el.value.trim();
+    if (cur && cur !== ncwVdcAutoValue) return;          // a name the user typed (or loaded from .env) stays
+    ncwVdcAutoValue = ncwDefaultVdcName();
+    el.value = ncwVdcAutoValue;
+  }
+  document.getElementById('ncw-cluster-name').addEventListener('input', ncwSyncVdcName);
+  document.getElementById('ncw-vdc-location').addEventListener('change', ncwSyncVdcName);
+
+  // Required fields get a red outline while they are empty and lose it as soon as they are filled.
+  // Conditional ones count only when their option is chosen (Cloud DNS zone, Cube templates).
+  function ncwMarkRequired() {
+    const val = id => (document.getElementById(id)?.value || '').trim();
+    const cloudDns = !!document.getElementById('ncw-dns-cloud')?.checked;
+    const req = [
+      ['ncw-ionos-token', true], ['ncw-ftp-user', true], ['ncw-ftp-pass', true], ['ncw-pull-secret', true],
+      ['ncw-cloud-zone', cloudDns],
+      ['ncw-cluster-name', true], ['ncw-base-domain', !cloudDns], ['ncw-ocp-version', true], ['ncw-vdc-name', true],
+      ['ncw-cp-template', val('ncw-cp-server-type') === 'CUBE'], ['ncw-w-template', val('ncw-w-server-type') === 'CUBE'],
+      ['ncw-mgmt-ssh-priv', true],
+    ];
+    for (const [id, needed] of req) {
+      const el = document.getElementById(id);
+      if (el) el.classList.toggle('ncw-req-missing', needed && !val(id));
+    }
+  }
+  ['input', 'change'].forEach(ev => document.addEventListener(ev, e => {
+    if (e.target && e.target.id && e.target.id.startsWith('ncw-') || (e.target && e.target.name === 'ncw-dns-provider')) ncwMarkRequired();
+  }));
+  ncwSyncVdcName();
+  ncwMarkRequired();
 
   // ── Cube template loader (control plane) ────────────────────────────────────
   // Cube templates are a fixed catalog, not scoped to a location like CPU
